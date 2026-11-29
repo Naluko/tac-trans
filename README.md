@@ -11,7 +11,11 @@
 
 ## 界面预览
 
-> 待补充实机截图（可将四宫格控制台 / 单页置顶悬浮窗截图放入 `docs/images/` 并在此引用，例如 `![主界面预览](docs/images/preview-main.png)`）。
+### 四宫格控制台（主界面）
+![TacTrans 四宫格控制台主界面](docs/images/preview-main.png)
+
+### 单页无边框置顶悬浮窗（可调透明度 / 快捷键切页）
+![TacTrans 单页无边框置顶悬浮窗](docs/images/preview-overlay.png)
 
 ---
 
@@ -186,6 +190,7 @@ tac-trans/
 │       ├── App.tsx              # 四宫格控制台 + 无边框单页悬浮窗主框架
 │       └── components/          # P1–P4 面板、SettingsModal、LogsModal、HotkeyRecorder
 ├── .github/workflows/ci.yml     # Windows CI 自动测试与构建流水线
+├── docs/images/                 # README 实机界面预览截图
 ├── config.example.json          # 默认配置结构参考模板（无密钥）
 ├── start.bat / start.ps1        # 一键自动构建并启动桌面客户端（支持直接双击）
 ├── restart.bat / restart.ps1    # 一键重启脚本（支持直接双击）
