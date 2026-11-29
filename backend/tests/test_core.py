@@ -506,13 +506,23 @@ def test_ocr_lock_hotkey_refcount_and_preview_speak(tmp_path: Path, monkeypatch)
     assert mgr.config.voice_out.tts_engine == "deepseek_tts"
 
 
-def test_desktop_private_auth_hides_token_from_html(monkeypatch) -> None:
+def test_desktop_private_auth_hides_token_from_html(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("TACTRANS_SKIP_PREWARM", "1")
     monkeypatch.delenv("TACTRANS_DISABLE_AUTH", raising=False)
+    import app.main as main_mod
     from app.desktop import _DesktopBridge
-    from app.main import app
 
-    client = TestClient(app, base_url="http://127.0.0.1:18765")
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text(
+        "<!doctype html><html><head><title>TacTrans</title></head><body></body></html>",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(main_mod, "FRONTEND_DIST", dist_dir)
+    monkeypatch.setattr(main_mod, "_FRONTEND_DIST_RESOLVED", dist_dir.resolve())
+    monkeypatch.setattr(main_mod, "_INDEX_HTML_CACHE", None)
+
+    client = TestClient(main_mod.app, base_url="http://127.0.0.1:18765")
     token = get_session_token()
 
     try:
@@ -532,6 +542,11 @@ def test_desktop_private_auth_hides_token_from_html(monkeypatch) -> None:
     resp_browser = client.get("/")
     assert resp_browser.status_code == 200
     assert f'<meta name="tactrans-token" content="{token}" />' in resp_browser.text
+
+    # Also verify missing dist directory cleanly returns 404
+    missing_dir = tmp_path / "missing_dist"
+    monkeypatch.setattr(main_mod, "_FRONTEND_DIST_RESOLVED", missing_dir.resolve())
+    assert client.get("/").status_code == 404
 
 
 def test_p1_mixed_en_ru_dedup_and_orig_preservation(tmp_path: Path, monkeypatch) -> None:

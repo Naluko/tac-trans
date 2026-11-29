@@ -559,45 +559,59 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 # Serve built React frontend in single-process production mode
 FRONTEND_DIST: Path = ROOT_DIR / "frontend" / "dist"
 _FRONTEND_DIST_RESOLVED: Path = FRONTEND_DIST.resolve()
-_INDEX_HTML_CACHE: tuple[int, str] | None = None
+_INDEX_HTML_CACHE: tuple[str, int, str] | None = None
 
 if FRONTEND_DIST.exists():
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
-    @app.get("/{full_path:path}")
-    async def serve_spa(full_path: str) -> Response:
-        global _INDEX_HTML_CACHE
-        if full_path and "\\" not in full_path and ":" not in full_path and not full_path.startswith("/"):
-            try:
-                candidate = (_FRONTEND_DIST_RESOLVED / full_path).resolve()
-                if (
-                    candidate.is_relative_to(_FRONTEND_DIST_RESOLVED)
-                    and candidate.is_file()
-                    and candidate.name != "index.html"
-                ):
-                    return FileResponse(candidate)
-            except OSError:
-                pass
 
-        index_path = _FRONTEND_DIST_RESOLVED / "index.html"
-        mtime_ns = index_path.stat().st_mtime_ns
-        if _INDEX_HTML_CACHE is None or _INDEX_HTML_CACHE[0] != mtime_ns:
-            _INDEX_HTML_CACHE = (mtime_ns, index_path.read_text(encoding="utf-8"))
-        html = _INDEX_HTML_CACHE[1]
-        if is_desktop_private_auth():
-            token_meta = '<meta name="tactrans-auth-mode" content="desktop-bridge" />'
-        else:
-            token_meta = f'<meta name="tactrans-token" content="{get_session_token()}" />'
-        if "</head>" in html:
-            html = html.replace("</head>", f"  {token_meta}\n  </head>", 1)
-        else:
-            html = token_meta + html
-        return HTMLResponse(
-            content=html,
-            headers={
-                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-                "Pragma": "no-cache",
-            },
-        )
+@app.get("/{full_path:path}")
+async def serve_spa(full_path: str) -> Response:
+    global _INDEX_HTML_CACHE
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    dist_root = _FRONTEND_DIST_RESOLVED
+    if (
+        dist_root.is_dir()
+        and full_path
+        and "\\" not in full_path
+        and ":" not in full_path
+        and not full_path.startswith("/")
+    ):
+        try:
+            candidate = (dist_root / full_path).resolve()
+            if (
+                candidate.is_relative_to(dist_root)
+                and candidate.is_file()
+                and candidate.name != "index.html"
+            ):
+                return FileResponse(candidate)
+        except OSError:
+            pass
+
+    index_path = dist_root / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(status_code=404, detail="Frontend not built")
+    mtime_ns = index_path.stat().st_mtime_ns
+    index_key = str(index_path)
+    if _INDEX_HTML_CACHE is None or _INDEX_HTML_CACHE[0] != index_key or _INDEX_HTML_CACHE[1] != mtime_ns:
+        _INDEX_HTML_CACHE = (index_key, mtime_ns, index_path.read_text(encoding="utf-8"))
+    html = _INDEX_HTML_CACHE[2]
+    if is_desktop_private_auth():
+        token_meta = '<meta name="tactrans-auth-mode" content="desktop-bridge" />'
+    else:
+        token_meta = f'<meta name="tactrans-token" content="{get_session_token()}" />'
+    if "</head>" in html:
+        html = html.replace("</head>", f"  {token_meta}\n  </head>", 1)
+    else:
+        html = token_meta + html
+    return HTMLResponse(
+        content=html,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+        },
+    )
