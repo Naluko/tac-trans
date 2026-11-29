@@ -1,0 +1,85 @@
+{
+  "game_profile": "wardogs",
+  "target_language": "en",
+  "api": {
+    "preset": "deepseek",
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key": "",
+    "llm_model": "deepseek-flash",
+    "vlm_model": "deepseek-flash",
+    "stt_mode": "deepseek_asr",
+    "stt_model": "deepseek-asr",
+    "vlm_override": {
+      "enabled": false,
+      "base_url": "",
+      "api_key": "",
+      "model": "",
+      "stt_mode": ""
+    },
+    "stt_override": {
+      "enabled": false,
+      "base_url": "",
+      "api_key": "",
+      "model": "",
+      "stt_mode": ""
+    },
+    "llm_override": {
+      "enabled": false,
+      "base_url": "",
+      "api_key": "",
+      "model": "",
+      "stt_mode": ""
+    }
+  },
+  "screen_ocr": {
+    "ocr_engine": "local_ocr",
+    "monitor_interval_ms": 1200,
+    "diff_threshold": 2.8,
+    "active_region_id": null,
+    "regions": []
+  },
+  "audio_in": {
+    "loopback_device_index": null,
+    "loopback_device_name": "",
+    "vad_mode": "silero",
+    "denoise_enabled": true,
+    "agc_enabled": true,
+    "silero_threshold": 0.35,
+    "vad_threshold": 0.012,
+    "silence_ms": 450,
+    "min_chunk_sec": 0.3,
+    "max_chunk_sec": 7.0
+  },
+  "voice_out": {
+    "mic_device_index": null,
+    "mic_device_name": "",
+    "virtual_mic_device_index": null,
+    "virtual_mic_device_name": "",
+    "monitor_device_index": null,
+    "monitor_device_name": "",
+    "enable_local_monitor": true,
+    "tts_engine": "deepseek_tts",
+    "deepseek_tts_voice": "tide",
+    "tts_voice": "en-US-AndrewNeural",
+    "tts_voice_ru": "ru-RU-DmitryNeural",
+    "tts_rate": "+15%",
+    "tts_pitch": "+0Hz",
+    "speech_style": "callout",
+    "game_ptt_mode": "off",
+    "game_ptt_key_1": "k",
+    "game_ptt_label_1": "小队麦",
+    "game_ptt_key_2": "l",
+    "game_ptt_label_2": "公麦",
+    "game_ptt_lead_ms": 130,
+    "game_ptt_tail_ms": 180
+  },
+  "hotkeys": {
+    "enabled": true,
+    "ocr_snip": "<alt>+q",
+    "ocr_rescan": "<alt>+w",
+    "ptt": "<alt>+v",
+    "ptt_channel_2": "",
+    "clip_translate": "<alt>+t",
+    "overlay_cycle": "<alt>+`"
+  }
+}

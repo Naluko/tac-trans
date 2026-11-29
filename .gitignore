@@ -1,0 +1,53 @@
+# Python & virtualenvs
+.venv/
+venv/
+env/
+backend/.venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Packaging & build outputs
+build/
+dist/
+frontend/dist/
+*.spec
+*.exe
+*.msi
+*.whl
+
+# Frontend dependencies & caches
+node_modules/
+frontend/node_modules/
+*.tsbuildinfo
+
+# Local model weights & large archives (prevent hitting GitHub 100MB limit)
+*.onnx
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+*.tar.gz
+*.zip
+
+# Local user data, encrypted API keys, logs & runtime caches (NEVER commit!)
+data/
+screenshots/
+.env
+.env.*
+!.env.example
+*.log
+*.bak
+*.tmp
+*.broken-*
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
