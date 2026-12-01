@@ -14,6 +14,9 @@ backend/.venv/
 # Packaging & build outputs
 build/
 dist/
+release/
+packaging/
+build_release.ps1
 frontend/dist/
 *.spec
 *.exe
@@ -51,3 +54,7 @@ screenshots/
 Thumbs.db
 .vscode/
 .idea/
+
+# 本地协作文件
+/collab/
+/AGENTS.md
