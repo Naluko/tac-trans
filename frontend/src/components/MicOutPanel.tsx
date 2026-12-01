@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef } from 'react';
+import { useAutoScroll } from '../hooks/useAutoScroll';
 import { Copy, Loader2, Mic, Radio, Settings2, Trash2, Volume2 } from 'lucide-react';
 import { api } from '../api';
 import { useVoiceOutLevel } from '../hooks/useTacTransSocket';
@@ -9,6 +10,8 @@ interface Props {
   config: AppConfig;
   items: VoiceOutItem[];
   voiceState: 'idle' | 'recording' | 'translating' | 'speaking';
+  voicePending: number;
+  voiceStage: string;
   onConfigChange: (cfg: AppConfig) => void;
   onOpenAudioSettings: () => void;
   onNotify: (level: 'info' | 'success' | 'warn' | 'error', msg: string) => void;
@@ -39,15 +42,20 @@ export const MicOutPanel = memo(function MicOutPanel({
   config,
   items,
   voiceState,
+  voicePending, voiceStage,
   onConfigChange,
   onOpenAudioSettings,
   onNotify,
 }: Props) {
-  const feedEndRef = useRef<HTMLDivElement>(null);
+  const feedScroll = useAutoScroll(items[items.length - 1]?.id ?? '');
+  const holdReleaseRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [items.length]);
+    return () => {
+      // 切页等同于松键；若启动请求仍在途中，完成后补发停录。
+      holdReleaseRef.current?.();
+    };
+  }, []);
 
   const handleToggleRecord = async (channel?: 'channel_1' | 'channel_2') => {
     try {
@@ -58,6 +66,54 @@ export const MicOutPanel = memo(function MicOutPanel({
       }
     } catch (e) {
       onNotify('error', (e as Error).message);
+    }
+  };
+
+  const handleHoldStart = async (
+    e: React.PointerEvent<HTMLButtonElement>,
+    channel?: 'channel_1' | 'channel_2'
+  ) => {
+    if (e.button !== 0 || voiceState === 'recording' || holdReleaseRef.current) return;
+    e.preventDefault();
+
+    let released = false;
+    let started = false;
+    const clearHold = () => {
+      if (holdReleaseRef.current === onRelease) holdReleaseRef.current = null;
+    };
+    const stopNow = () => {
+      // 等后端确认停止，避免快速连按把同一段采集误当作下一句。
+      void api.stopVoiceOut().catch((err) => onNotify('error', (err as Error).message)).finally(clearHold);
+    };
+    const cleanup = () => {
+      window.removeEventListener('pointerup', onRelease);
+      window.removeEventListener('pointercancel', onRelease);
+      window.removeEventListener('blur', onRelease);
+    };
+    const onRelease = () => {
+      if (released) return;
+      released = true;
+      cleanup();
+      if (started) {
+        stopNow();
+      }
+    };
+
+    holdReleaseRef.current = onRelease;
+    window.addEventListener('pointerup', onRelease);
+    window.addEventListener('pointercancel', onRelease);
+    window.addEventListener('blur', onRelease);
+
+    try {
+      await api.startVoiceOut(channel ?? null);
+      started = true;
+      if (released) {
+        stopNow();
+      }
+    } catch (err) {
+      cleanup();
+      clearHold();
+      onNotify('error', (err as Error).message);
     }
   };
 
@@ -145,47 +201,34 @@ export const MicOutPanel = memo(function MicOutPanel({
 
       {/* PTT Control Bar */}
       <div className="px-3.5 py-2.5 border-b border-slate-800/70 bg-slate-950/40 flex flex-wrap items-center gap-2.5 shrink-0">
-        {voiceState !== 'idle' ? (
+        {voicePending > 0 && <span className="inline-flex items-center gap-1 text-xs text-violet-300">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          {voiceStage === 'speaking' ? '播报中' : '转译中'}（{voicePending}）
+        </span>}
+        {voiceState === 'recording' ? (
           <button
             onClick={() => handleToggleRecord()}
-            disabled={voiceState === 'translating' || voiceState === 'speaking'}
-            className={`inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition shadow-md shrink-0 min-w-[162px] ${
-              voiceState === 'recording'
-                ? 'bg-rose-500 text-white animate-pulse shadow-rose-500/30'
-                : 'bg-violet-500/30 text-violet-200 border border-violet-500/40 cursor-wait'
-            }`}
+            className="inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-xs font-bold shadow-md shrink-0 min-w-[162px] bg-rose-500 text-white animate-pulse"
           >
-            {voiceState === 'recording' ? (
-              <>
                 <Radio className="h-4 w-4 animate-ping" />
-                说话中… 再按发送
-              </>
-            ) : voiceState === 'translating' ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" />
-                正在转译{config.target_language === 'ru' ? '俄语' : '英文'}…
-              </>
-            ) : (
-              <>
-                <Volume2 className="h-4 w-4 animate-bounce" />
-                向队友播报中…
-              </>
-            )}
+                说话中… 松开结束
           </button>
         ) : config.hotkeys.ptt_channel_2 ? (
           <div className="flex items-center gap-1.5 shrink-0">
             <button
-              onClick={() => handleToggleRecord('channel_1')}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-2 text-xs font-bold text-white transition shadow-md shadow-emerald-600/20"
-              title={`按 ${formatHotkey(config.hotkeys.ptt)} 说中文发往 ${config.voice_out.game_ptt_label_1}`}
+              type="button"
+              onPointerDown={(e) => handleHoldStart(e, 'channel_1')}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-2 text-xs font-bold text-white transition shadow-md shadow-emerald-600/20 select-none"
+              title={`按住 ${formatHotkey(config.hotkeys.ptt)} 说中文，松开发往 ${config.voice_out.game_ptt_label_1}`}
             >
               <Mic className="h-3.5 w-3.5" />
               {config.voice_out.game_ptt_label_1} ({formatHotkey(config.hotkeys.ptt)})
             </button>
             <button
-              onClick={() => handleToggleRecord('channel_2')}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 px-3 py-2 text-xs font-bold text-white transition shadow-md shadow-amber-600/20"
-              title={`按 ${formatHotkey(config.hotkeys.ptt_channel_2)} 说中文发往 ${config.voice_out.game_ptt_label_2}`}
+              type="button"
+              onPointerDown={(e) => handleHoldStart(e, 'channel_2')}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 px-3 py-2 text-xs font-bold text-white transition shadow-md shadow-amber-600/20 select-none"
+              title={`按住 ${formatHotkey(config.hotkeys.ptt_channel_2)} 说中文，松开发往 ${config.voice_out.game_ptt_label_2}`}
             >
               <Mic className="h-3.5 w-3.5" />
               {config.voice_out.game_ptt_label_2} ({formatHotkey(config.hotkeys.ptt_channel_2)})
@@ -193,11 +236,13 @@ export const MicOutPanel = memo(function MicOutPanel({
           </div>
         ) : (
           <button
-            onClick={() => handleToggleRecord('channel_1')}
-            className="inline-flex items-center justify-center gap-2 rounded-lg bg-violet-500 hover:bg-violet-400 px-4 py-2 text-xs font-bold text-white transition shadow-md shadow-violet-500/20 shrink-0 min-w-[162px]"
+            type="button"
+            onPointerDown={(e) => handleHoldStart(e, 'channel_1')}
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-violet-500 hover:bg-violet-400 px-4 py-2 text-xs font-bold text-white transition shadow-md shadow-violet-500/20 shrink-0 min-w-[162px] select-none"
+            title={`按住 ${formatHotkey(config.hotkeys.ptt)} 或长按此按钮说话，松开自动发送`}
           >
             <Mic className="h-4 w-4" />
-            开麦说中文 ({formatHotkey(config.hotkeys.ptt)})
+            按住说中文 ({formatHotkey(config.hotkeys.ptt)})
           </button>
         )}
 
@@ -265,15 +310,15 @@ export const MicOutPanel = memo(function MicOutPanel({
       </div>
 
       {/* Outgoing history */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-2 min-h-0">
+      <div {...feedScroll} className="flex-1 overflow-y-auto p-3 space-y-2 min-h-0">
         {items.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-4 text-slate-500 text-xs">
             <p className="text-slate-400 font-medium">
-              按 <span className="text-emerald-300">{formatHotkey(config.hotkeys.ptt)}</span> 说中文发{config.voice_out.game_ptt_label_1}
+              按住 <span className="text-emerald-300">{formatHotkey(config.hotkeys.ptt)}</span> 说中文（松开发{config.voice_out.game_ptt_label_1}）
               {config.hotkeys.ptt_channel_2 ? (
                 <>
-                  {' · 按 '}
-                  <span className="text-amber-300">{formatHotkey(config.hotkeys.ptt_channel_2)}</span> 发{config.voice_out.game_ptt_label_2}
+                  {' · 按住 '}
+                  <span className="text-amber-300">{formatHotkey(config.hotkeys.ptt_channel_2)}</span>（松开发{config.voice_out.game_ptt_label_2}）
                 </>
               ) : null}
             </p>
@@ -322,7 +367,6 @@ export const MicOutPanel = memo(function MicOutPanel({
             </div>
           ))
         )}
-        <div ref={feedEndRef} />
       </div>
     </section>
   );

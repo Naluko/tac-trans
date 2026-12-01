@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
+import { useAutoScroll } from '../hooks/useAutoScroll';
 import { Copy, FolderOpen, ScrollText, Search, Trash2, X } from 'lucide-react';
 import { api } from '../api';
 import type { LogEntry } from '../types';
@@ -14,7 +15,6 @@ export function LogsModal({ open, logs, onClose, onNotify }: Props) {
   const [levelFilter, setLevelFilter] = useState<'all' | 'warn_err' | 'error'>('all');
   const [moduleFilter, setModuleFilter] = useState<string>('全部');
   const [query, setQuery] = useState('');
-  const endRef = useRef<HTMLDivElement>(null);
 
   const modules = useMemo(
     () => ['全部', ...Array.from(new Set(logs.map((l) => l.module)))],
@@ -35,11 +35,7 @@ export function LogsModal({ open, logs, onClose, onNotify }: Props) {
     });
   }, [logs, levelFilter, moduleFilter, query]);
 
-  useEffect(() => {
-    if (open) {
-      endRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [open, filtered.length]);
+  const feedScroll = useAutoScroll(filtered[filtered.length - 1]?.id ?? '', open);
 
   if (!open) return null;
 
@@ -171,7 +167,7 @@ export function LogsModal({ open, logs, onClose, onNotify }: Props) {
         </div>
 
         {/* Log stream */}
-        <div className="flex-1 overflow-y-auto p-3 font-mono text-xs space-y-1 bg-slate-950/80">
+        <div {...feedScroll} className="flex-1 overflow-y-auto p-3 font-mono text-xs space-y-1 bg-slate-950/80">
           {filtered.length === 0 ? (
             <div className="h-full flex items-center justify-center text-slate-500">
               暂无匹配的日志记录
@@ -212,7 +208,6 @@ export function LogsModal({ open, logs, onClose, onNotify }: Props) {
               </div>
             ))
           )}
-          <div ref={endRef} />
         </div>
       </div>
     </div>

@@ -1,4 +1,5 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useState } from 'react';
+import { useAutoScroll } from '../hooks/useAutoScroll';
 import {
   Camera,
   Copy,
@@ -15,23 +16,6 @@ import {
 import { api } from '../api';
 import type { AppConfig, OcrItem } from '../types';
 import { formatHotkey } from '../utils/hotkey';
-
-const SPEAKER_COLORS = [
-  'text-cyan-300',
-  'text-emerald-300',
-  'text-amber-300',
-  'text-violet-300',
-  'text-sky-300',
-  'text-rose-300',
-];
-
-function getSpeakerColor(name: string): string {
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) {
-    hash = (hash * 31 + name.charCodeAt(i)) | 0;
-  }
-  return SPEAKER_COLORS[Math.abs(hash) % SPEAKER_COLORS.length];
-}
 
 function detectOrigLangTag(orig: string): { label: string; cls: string } | null {
   if (!orig) return null;
@@ -78,11 +62,7 @@ export const ScreenPanel = memo(function ScreenPanel({
   const [busyAction, setBusyAction] = useState(false);
   const [showPreviews, setShowPreviews] = useState(false);
   const [showOriginals, setShowOriginals] = useState(true);
-  const feedEndRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [items.length]);
+  const feedScroll = useAutoScroll(items[items.length - 1]?.id ?? '');
 
   const regions = config.screen_ocr.regions;
   const activeRegionId = config.screen_ocr.active_region_id ?? regions[0]?.id ?? '';
@@ -369,7 +349,7 @@ export const ScreenPanel = memo(function ScreenPanel({
       </div>
 
       {/* Game Chat-Box Style Feed */}
-      <div className="flex-1 overflow-y-auto p-2.5 min-h-0">
+      <div {...feedScroll} className="flex-1 overflow-y-auto p-2.5 min-h-0">
         {items.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-6 py-4 text-slate-400">
             <Camera className="h-8 w-8 text-slate-600 mb-2" />
@@ -433,11 +413,7 @@ export const ScreenPanel = memo(function ScreenPanel({
                               </span>
                             )}
                             {entry.speaker && (
-                              <span
-                                className={`text-[13px] font-bold shrink-0 ${getSpeakerColor(
-                                  entry.speaker
-                                )}`}
-                              >
+                              <span className="text-[13px] font-semibold text-white shrink-0">
                                 [{entry.speaker}]
                               </span>
                             )}
@@ -465,7 +441,6 @@ export const ScreenPanel = memo(function ScreenPanel({
                 </div>
               );
             })}
-            <div ref={feedEndRef} />
           </div>
         )}
       </div>

@@ -42,11 +42,15 @@ export const QuickTextPanel = memo(function QuickTextPanel({ config, gameQuickPh
     if (!text || loading) return;
     setLoading(true);
     try {
-      const res = await api.translateText(text, config.voice_out.speech_style, true);
+      // 「翻并播报」仅翻译并语音播报，不写入剪贴板；「翻并复制」才复制译文。
+      const shouldCopy = !andSpeak;
+      const res = await api.translateText(text, config.voice_out.speech_style, shouldCopy);
       const out = String(res.translated || '');
       setInput('');
-      onNotify('success', `已复制${langLabel}（游戏内 Ctrl+V 发送）: ${out}`);
-      if (andSpeak && out) {
+      if (shouldCopy) {
+        if (res.copied) onNotify('success', `已复制${langLabel}（游戏内 Ctrl+V 发送）: ${out}`);
+        else onNotify('warn', '翻译成功，剪贴板写入失败。可从历史记录重新复制。');
+      } else if (out) {
         await api.speakTarget(out, text);
       }
     } catch (e) {
@@ -137,7 +141,7 @@ export const QuickTextPanel = memo(function QuickTextPanel({ config, gameQuickPh
               handleTranslate(e.ctrlKey);
             }
           }}
-          placeholder={`输入中文按 Enter 翻成地道${langLabel}并自动复制（Ctrl+Enter 同时语音播报）`}
+          placeholder={`输入中文按 Enter 翻成地道${langLabel}并自动复制（Ctrl+Enter 仅翻译并语音播报）`}
           className="flex-1 min-w-0 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
         />
         <button
@@ -221,6 +225,7 @@ export const QuickTextPanel = memo(function QuickTextPanel({ config, gameQuickPh
                   </div>
                   <div className="text-[11px] text-slate-500 truncate">
                     {item.source} · {item.ts} · {item.latency_ms}ms
+                    {item.copy_error && <span className="ml-2 text-amber-300">复制失败</span>}
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">

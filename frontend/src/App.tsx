@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Crosshair,
   GripVertical,
   LayoutGrid,
   Minus,
@@ -82,6 +81,7 @@ export function App() {
     audioRunning,
     audioVadEngine,
     voiceState,
+    voicePending, voiceStage,
     ocrItems,
     subtitles,
     voiceItems,
@@ -305,7 +305,12 @@ export function App() {
           </>
         ) : (
           <>
-            <Crosshair className="h-8 w-8 text-cyan-400 animate-spin" />
+            <img
+              src="/icon.png"
+              alt="TacTrans"
+              draggable={false}
+              className="h-12 w-12 rounded-xl object-cover shadow-lg shadow-cyan-500/25 border border-slate-700/70 animate-pulse"
+            />
             <p className="text-sm">正在连接 TacTrans 本地引擎...</p>
           </>
         )}
@@ -347,6 +352,7 @@ export function App() {
             config={boot.config}
             items={voiceItems}
             voiceState={voiceState}
+            voicePending={voicePending} voiceStage={voiceStage}
             onConfigChange={handleConfigChange}
             onOpenAudioSettings={handleOpenAudioSettings}
             onNotify={notify}
@@ -483,9 +489,12 @@ export function App() {
         <header className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 bg-slate-900/95 shrink-0 select-none">
           <div className="pywebview-drag-region flex items-center gap-2.5 min-w-0 cursor-move">
             <div className="flex items-center gap-2">
-              <div className="h-7 w-7 rounded-lg bg-gradient-to-br from-cyan-400 to-emerald-500 flex items-center justify-center text-slate-950 font-black shadow-md shadow-cyan-500/20">
-                <Crosshair className="h-4 w-4" />
-              </div>
+              <img
+                src="/icon.png"
+                alt="TacTrans"
+                draggable={false}
+                className="h-7 w-7 rounded-lg object-cover shadow-md shadow-cyan-500/20 border border-slate-700/70 bg-slate-950"
+              />
               <div>
                 <h1 className="text-sm font-extrabold tracking-wide text-slate-100 leading-none">
                   TacTrans
@@ -670,10 +679,14 @@ export function App() {
           initialTab={settingsTab}
           config={boot.config}
           presets={boot.presets}
+          comboPresets={boot.combo_presets ?? []}
           gameProfiles={boot.game_profiles}
           ttsVoices={boot.tts_voices}
           ttsVoicesRu={boot.tts_voices_ru}
           deepseekTtsVoices={boot.deepseek_tts_voices}
+          doubaoTtsVoicesV3={boot.doubao_tts_voices_v3 ?? []}
+          doubaoTtsVoicesV2={boot.doubao_tts_voices_v2 ?? boot.doubao_tts_voices ?? []}
+          doubaoTtsResources={boot.doubao_tts_resources ?? []}
           loopbackDevices={boot.loopback_devices}
           ioDevices={boot.io_devices}
           onClose={() => setSettingsOpen(false)}

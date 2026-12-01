@@ -1,30 +1,22 @@
-import { ExternalLink, Loader2, Play, RefreshCw } from 'lucide-react';
-import type { AppConfig, AudioIoDevice, LoopbackDevice, TtsVoice } from '../../types';
+import { AudioLines, ExternalLink, RefreshCw } from 'lucide-react';
+import type { AppConfig, AudioIoDevice, LoopbackDevice } from '../../types';
 
 interface Props {
   draft: AppConfig;
   loopbackDevices: LoopbackDevice[];
   ioDevices: { inputs: AudioIoDevice[]; outputs: AudioIoDevice[] };
-  ttsVoices: TtsVoice[];
-  ttsVoicesRu: TtsVoice[];
-  deepseekTtsVoices: TtsVoice[];
-  testingTts: boolean;
   onChange: (next: AppConfig) => void;
   onDevicesRefresh: () => void;
-  onTestTts: () => void;
+  onOpenTtsSettings: () => void;
 }
 
 export function AudioTab({
   draft,
   loopbackDevices,
   ioDevices,
-  ttsVoices,
-  ttsVoicesRu,
-  deepseekTtsVoices,
-  testingTts,
   onChange,
   onDevicesRefresh,
-  onTestTts,
+  onOpenTtsSettings,
 }: Props) {
   return (
     <div className="space-y-4">
@@ -341,197 +333,28 @@ export function AudioTab({
           </select>
         </div>
 
-        {/* TTS Engine & Voice selection */}
-        <div className="sm:col-span-2 rounded-lg border border-violet-500/25 bg-slate-950/60 p-3 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold text-slate-200">语音合成引擎与音色 (TTS)</span>
-            <div className="flex rounded-md border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() =>
-                  onChange({
-                    ...draft,
-                    voice_out: { ...draft.voice_out, tts_engine: 'deepseek_tts' },
-                  })
-                }
-                className={`px-2 py-0.5 rounded transition ${
-                  draft.voice_out.tts_engine === 'deepseek_tts'
-                    ? 'bg-cyan-500/25 text-cyan-200 font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                DeepSeek 官方 TTS（推荐 · 100% 同声稳定）
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onChange({
-                    ...draft,
-                    voice_out: { ...draft.voice_out, tts_engine: 'edge_tts' },
-                  })
-                }
-                className={`px-2 py-0.5 rounded transition ${
-                  draft.voice_out.tts_engine === 'edge_tts'
-                    ? 'bg-violet-500/25 text-violet-200 font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Edge-TTS（免费 · 可调语速音高）
-              </button>
-            </div>
+        {/* Link to TTS settings moved under Model Settings */}
+        <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-500/25 bg-slate-950/60 px-3 py-2.5">
+          <div className="flex items-center gap-2 text-xs text-slate-300">
+            <AudioLines className="h-4 w-4 text-violet-300 shrink-0" />
+            <span>
+              当前语音合成引擎：
+              <strong className="ml-1 text-violet-200">
+                {draft.voice_out.tts_engine === 'deepseek_tts'
+                  ? `DeepSeek 官方 TTS (${draft.voice_out.deepseek_tts_voice})`
+                  : draft.voice_out.tts_engine === 'doubao_tts'
+                    ? `火山豆包语音 TTS (${draft.target_language === 'ru' ? draft.voice_out.doubao_tts_voice_ru : draft.voice_out.doubao_tts_voice})`
+                    : `Edge-TTS (${draft.target_language === 'ru' ? draft.voice_out.tts_voice_ru : draft.voice_out.tts_voice})`}
+              </strong>
+            </span>
           </div>
-
-          {draft.voice_out.tts_engine === 'deepseek_tts' ? (
-            <div className="flex gap-2">
-              <select
-                value={draft.voice_out.deepseek_tts_voice}
-                onChange={(e) =>
-                  onChange({
-                    ...draft,
-                    voice_out: {
-                      ...draft.voice_out,
-                      deepseek_tts_voice: e.target.value as 'tide' | 'stella',
-                    },
-                  })
-                }
-                className="flex-1 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
-              >
-                {deepseekTtsVoices.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={onTestTts}
-                disabled={testingTts}
-                className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-3.5 py-1.5 font-semibold text-violet-200 hover:bg-violet-500/25 shrink-0"
-              >
-                {testingTts ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Play className="h-3.5 w-3.5" />
-                )}
-                试听效果
-              </button>
-            </div>
-          ) : (
-            <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    英语音色 (EN · 16种)
-                  </label>
-                  <select
-                    value={draft.voice_out.tts_voice}
-                    onChange={(e) =>
-                      onChange({
-                        ...draft,
-                        voice_out: { ...draft.voice_out, tts_voice: e.target.value },
-                      })
-                    }
-                    className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200"
-                  >
-                    {ttsVoices.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">俄语音色 (RU)</label>
-                  <div className="flex gap-1.5">
-                    <select
-                      value={draft.voice_out.tts_voice_ru}
-                      onChange={(e) =>
-                        onChange({
-                          ...draft,
-                          voice_out: { ...draft.voice_out, tts_voice_ru: e.target.value },
-                        })
-                      }
-                      className="flex-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200"
-                    >
-                      {ttsVoicesRu.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.name}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={onTestTts}
-                      disabled={testingTts}
-                      className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-3 py-1.5 font-semibold text-violet-200 hover:bg-violet-500/25 shrink-0"
-                    >
-                      {testingTts ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Play className="h-3.5 w-3.5" />
-                      )}
-                      试听
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <div className="flex items-center justify-between text-slate-300 mb-1">
-                    <span className="font-medium">播报语速</span>
-                    <span className="font-mono text-cyan-300">{draft.voice_out.tts_rate}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={-20}
-                    max={40}
-                    step={5}
-                    value={parseInt(draft.voice_out.tts_rate, 10) || 0}
-                    onChange={(e) => {
-                      const n = Number(e.target.value);
-                      onChange({
-                        ...draft,
-                        voice_out: { ...draft.voice_out, tts_rate: `${n >= 0 ? '+' : ''}${n}%` },
-                      });
-                    }}
-                    className="w-full accent-cyan-400"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between text-slate-300 mb-1">
-                    <span className="font-medium">音高微调 (Pitch)</span>
-                    <span className="font-mono text-violet-300">
-                      {draft.voice_out.tts_pitch || '+0Hz'}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={-15}
-                    max={15}
-                    step={1}
-                    value={parseInt(draft.voice_out.tts_pitch || '0', 10) || 0}
-                    onChange={(e) => {
-                      const n = Number(e.target.value);
-                      onChange({
-                        ...draft,
-                        voice_out: {
-                          ...draft.voice_out,
-                          tts_pitch: `${n >= 0 ? '+' : ''}${n}Hz`,
-                        },
-                      });
-                    }}
-                    className="w-full accent-violet-400"
-                  />
-                </div>
-              </div>
-            </>
-          )}
-          <p className="text-[11px] text-slate-500">
-            说明：国内直连 Edge-TTS 偶发断连会触发兜底变声；使用{' '}
-            <strong>DeepSeek 官方 TTS</strong> 可确保小队麦与公麦 100% 永远保持同一人声（支持英语与俄语）。
-          </p>
+          <button
+            type="button"
+            onClick={onOpenTtsSettings}
+            className="rounded-md border border-violet-500/40 bg-violet-500/15 px-2.5 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-500/25 transition shrink-0"
+          >
+            前往「模型设置 → 语音合成设置」调整音色 →
+          </button>
         </div>
 
         {/* Local Monitor Playback & Device */}

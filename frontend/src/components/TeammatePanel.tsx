@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react';
+import { useAutoScroll } from '../hooks/useAutoScroll';
 import {
   AudioWaveform,
   Headphones,
@@ -203,7 +204,7 @@ export const TeammatePanel = memo(function TeammatePanel({
     config.audio_in.silero_threshold
   );
   const thresholdTimerRef = useRef<number | undefined>(undefined);
-  const feedEndRef = useRef<HTMLDivElement>(null);
+  const feedScroll = useAutoScroll(subtitles[subtitles.length - 1]?.id ?? '');
 
   useEffect(() => {
     setLocalRmsThreshold(config.audio_in.vad_threshold);
@@ -221,9 +222,6 @@ export const TeammatePanel = memo(function TeammatePanel({
     };
   }, []);
 
-  useEffect(() => {
-    feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [subtitles.length]);
 
   const selectedIdx: number | null =
     config.audio_in.loopback_device_index ??
@@ -623,7 +621,7 @@ export const TeammatePanel = memo(function TeammatePanel({
       </div>
 
       {/* Subtitle feed */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-2.5 min-h-0">
+      <div {...feedScroll} className="flex-1 overflow-y-auto p-3 space-y-2.5 min-h-0">
         {subtitles.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-6 py-4 text-slate-400">
             <Headphones className="h-8 w-8 text-slate-600 mb-2" />
@@ -652,7 +650,6 @@ export const TeammatePanel = memo(function TeammatePanel({
             </div>
           ))
         )}
-        <div ref={feedEndRef} />
       </div>
     </section>
   );

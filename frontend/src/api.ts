@@ -118,11 +118,36 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
-  testApi: (draftApi?: { base_url?: string; api_key?: string; model?: string }) =>
-    request<{ ok: boolean; model: string; latency_ms: number; reply: string }>('/api/test-api', {
-      method: 'POST',
-      body: draftApi ? JSON.stringify(draftApi) : undefined,
-    }),
+  testApi: (draftApi?: {
+    provider?: string;
+    base_url?: string;
+    api_key?: string;
+    model?: string;
+    capability?: 'llm' | 'vlm';
+  }) =>
+    request<{ ok: boolean; model: string; capability?: string; latency_ms: number; reply: string }>(
+      '/api/test-api',
+      {
+        method: 'POST',
+        body: draftApi ? JSON.stringify(draftApi) : undefined,
+      }
+    ),
+  testStt: (draftStt: {
+    provider?: string;
+    base_url?: string;
+    api_key?: string;
+    app_id?: string;
+    auth_mode?: 'api_key' | 'legacy_app';
+    stt_mode?: 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions';
+    model?: string;
+  }) =>
+    request<{ ok: boolean; model: string; stt_mode: string; latency_ms: number; transcript: string }>(
+      '/api/test-stt',
+      {
+        method: 'POST',
+        body: JSON.stringify(draftStt),
+      }
+    ),
 
   // P1: Screen OCR
   selectRegion: (name: string) =>

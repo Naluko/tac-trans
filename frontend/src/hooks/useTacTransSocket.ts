@@ -78,6 +78,8 @@ export interface LiveSocketState {
   audioRunning: boolean;
   audioVadEngine: 'silero' | 'rms';
   voiceState: VoiceState;
+  voicePending: number;
+  voiceStage: string;
   ocrItems: OcrItem[];
   subtitles: TeammateSubtitle[];
   voiceItems: VoiceOutItem[];
@@ -93,6 +95,8 @@ const INITIAL_STATE: LiveSocketState = {
   audioRunning: false,
   audioVadEngine: 'silero',
   voiceState: 'idle',
+  voicePending: 0,
+  voiceStage: 'idle',
   ocrItems: [],
   subtitles: [],
   voiceItems: [],
@@ -110,7 +114,7 @@ type SocketAction =
   | { type: 'OCR_RESULT'; item: OcrItem }
   | { type: 'AUDIO_IN_STATUS'; running: boolean; vadEngine?: 'silero' | 'rms' }
   | { type: 'TEAMMATE_SUBTITLE'; item: TeammateSubtitle }
-  | { type: 'VOICE_OUT_STATUS'; state?: VoiceState }
+  | { type: 'VOICE_OUT_STATUS'; state?: VoiceState; pending?: number; stage?: string }
   | { type: 'VOICE_OUT_RESULT'; item: VoiceOutItem }
   | { type: 'QUICK_TEXT_RESULT'; item: QuickTextItem }
   | { type: 'LOG_ENTRY'; entry: LogEntry }
@@ -128,7 +132,9 @@ function socketReducer(state: LiveSocketState, action: SocketAction): LiveSocket
         ocrMonitoring: action.data.status.ocr_monitoring,
         audioRunning: action.data.status.audio_in_running,
         audioVadEngine: action.data.config.audio_in.vad_mode,
-        voiceState: action.data.status.voice_out_recording ? 'recording' : 'idle',
+        voiceState: action.data.status.voice_out?.state ?? (action.data.status.voice_out_recording ? 'recording' : 'idle'),
+        voicePending: action.data.status.voice_out?.pending ?? 0,
+        voiceStage: action.data.status.voice_out?.busy_stage ?? 'idle',
       };
     case 'HISTORY_SYNC':
       return {
@@ -167,6 +173,8 @@ function socketReducer(state: LiveSocketState, action: SocketAction): LiveSocket
       return {
         ...state,
         voiceState: action.state ?? state.voiceState,
+        voicePending: action.pending ?? 0,
+        voiceStage: action.stage ?? 'idle',
       };
     case 'VOICE_OUT_RESULT':
       return { ...state, voiceItems: [...state.voiceItems.slice(-39), action.item] };
@@ -303,6 +311,8 @@ export function useTacTransSocket(callbacks: HookCallbacks) {
             case 'voice_out_status':
               dispatch({
                 type: 'VOICE_OUT_STATUS',
+                pending: p.pending,
+                stage: p.busy_stage,
                 state: p.state,
               });
               if (!p.recording) {

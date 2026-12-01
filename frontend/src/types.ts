@@ -1,3 +1,9 @@
+export interface RecommendedSttOption {
+  model: string;
+  mode: 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions';
+  note?: string;
+}
+
 export interface ProviderPreset {
   name: string;
   badge: string;
@@ -5,9 +11,41 @@ export interface ProviderPreset {
   base_url: string;
   llm_model: string;
   vlm_model: string;
-  stt_mode: 'deepseek_asr' | 'chat_audio' | 'transcriptions';
+  stt_mode: 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions';
   stt_model: string;
+  requires_app_id?: boolean;
+  supports_llm?: boolean;
+  supports_vlm?: boolean;
+  supports_stt?: boolean;
+  supports_tts?: boolean;
+  recommended_llm?: string[];
+  recommended_vlm?: string[];
+  recommended_stt?: RecommendedSttOption[];
+  model_notes?: Record<string, string>;
   docs_url: string;
+}
+
+export interface ProviderCredential {
+  base_url: string;
+  api_key: string;
+  app_id?: string;
+  auth_mode?: 'api_key' | 'legacy_app';
+}
+
+export interface ComboPreset {
+  id: string;
+  name: string;
+  badge: string;
+  description: string;
+  llm_provider: string;
+  llm_model: string;
+  vlm_provider: string;
+  vlm_model: string;
+  stt_provider: string;
+  stt_mode: 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions';
+  stt_model: string;
+  tts_engine: 'deepseek_tts' | 'doubao_tts' | 'edge_tts';
+  ocr_engine: 'local_ocr' | 'vlm';
 }
 
 export interface GameProfile {
@@ -51,7 +89,7 @@ export interface ModuleApiOverride {
   base_url: string;
   api_key: string;
   model: string;
-  stt_mode?: '' | 'deepseek_asr' | 'chat_audio' | 'transcriptions';
+  stt_mode?: '' | 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions';
 }
 
 export interface AppConfig {
@@ -61,10 +99,14 @@ export interface AppConfig {
     preset: string;
     base_url: string;
     api_key: string;
+    llm_provider: string;
+    vlm_provider: string;
+    stt_provider: string;
     llm_model: string;
     vlm_model: string;
-    stt_mode: 'deepseek_asr' | 'chat_audio' | 'transcriptions';
+    stt_mode: 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions';
     stt_model: string;
+    providers: Record<string, ProviderCredential>;
     vlm_override: ModuleApiOverride;
     stt_override: ModuleApiOverride;
     llm_override: ModuleApiOverride;
@@ -96,8 +138,19 @@ export interface AppConfig {
     monitor_device_index: number | null;
     monitor_device_name: string;
     enable_local_monitor: boolean;
-    tts_engine: 'deepseek_tts' | 'edge_tts';
+    tts_engine: 'deepseek_tts' | 'doubao_tts' | 'edge_tts';
     deepseek_tts_voice: 'tide' | 'stella';
+    doubao_tts_auth_mode?: 'api_key' | 'legacy_app';
+    doubao_tts_app_id: string;
+    doubao_tts_access_key: string;
+    doubao_tts_resource_id: string;
+    doubao_tts_voice: string;
+    doubao_tts_voice_ru: string;
+    doubao_tts_language: 'auto' | 'en' | 'ru' | 'zh-cn';
+    doubao_tts_similarity: 'natural' | 'high_fidelity';
+    doubao_tts_speech_rate: number;
+    doubao_tts_loudness_rate: number;
+    doubao_tts_pitch: number;
     tts_voice: string;
     tts_voice_ru: string;
     tts_rate: string;
@@ -181,16 +234,22 @@ export interface AudioIoDevice {
 export interface BootstrapData {
   config: AppConfig;
   presets: Record<string, ProviderPreset>;
+  combo_presets?: ComboPreset[];
   game_profiles: Record<string, GameProfile>;
   game_quick_phrases: Record<string, QuickPhrase[]>;
   tts_voices: TtsVoice[];
   tts_voices_ru: TtsVoice[];
   deepseek_tts_voices: TtsVoice[];
+  doubao_tts_voices?: TtsVoice[];
+  doubao_tts_voices_v3?: TtsVoice[];
+  doubao_tts_voices_v2?: TtsVoice[];
+  doubao_tts_resources?: TtsVoice[];
   logs: LogEntry[];
   status: {
     ocr_monitoring: boolean;
     audio_in_running: boolean;
     voice_out_recording: boolean;
+    voice_out?: { state: 'idle' | 'recording' | 'translating' | 'speaking'; pending: number; busy_stage: string };
     has_api_key: boolean;
   };
   monitors: MonitorInfo[];
@@ -248,6 +307,7 @@ export interface QuickTextItem {
   style: string;
   latency_ms: number;
   copied: boolean;
+  copy_error?: string;
 }
 
 export interface ToastMessage {

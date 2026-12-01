@@ -53,7 +53,7 @@ export function GameHotkeyTab({ draft, gameProfiles, onChange }: Props) {
     },
     {
       key: 'ptt',
-      label: `${draft.voice_out.game_ptt_label_1}开麦说中文热键 (P3)`,
+      label: `${draft.voice_out.game_ptt_label_1}开麦热键 · 按住说话松开发送 (P3)`,
       value: draft.hotkeys.ptt,
       colorClass: 'text-violet-300',
       presets: [
@@ -79,7 +79,7 @@ export function GameHotkeyTab({ draft, gameProfiles, onChange }: Props) {
     },
     {
       key: 'ptt_channel_2',
-      label: `${draft.voice_out.game_ptt_label_2}开麦说中文热键 (P3)`,
+      label: `${draft.voice_out.game_ptt_label_2}开麦热键 · 按住说话松开发送 (P3)`,
       value: draft.hotkeys.ptt_channel_2,
       colorClass: 'text-amber-300',
       placeholder: '点击录制（如 Alt+3）',
@@ -256,6 +256,7 @@ export function GameHotkeyTab({ draft, gameProfiles, onChange }: Props) {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <p className="text-xs text-slate-400">CapsLock 用作全局热键时，Windows 仍会切换大小写状态。</p>
           {hotkeyCards.map((card) => (
             <div key={card.key}>
               <div className="flex items-center justify-between mb-1">

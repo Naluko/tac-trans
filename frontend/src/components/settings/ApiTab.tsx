@@ -1,309 +1,1733 @@
 import { useState } from 'react';
-import { CheckCircle2, Eye, EyeOff, Loader2, Lock } from 'lucide-react';
-import type { AppConfig, ProviderPreset } from '../../types';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowRight,
+  AudioLines,
+  CheckCircle2,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Layers,
+  Loader2,
+  Lock,
+  MessageSquareText,
+  Mic,
+  Play,
+  RotateCcw,
+  ScanEye,
+  Sparkles,
+  Volume2,
+  X,
+} from 'lucide-react';
+import type {
+  AppConfig,
+  ComboPreset,
+  ProviderPreset,
+  TtsVoice,
+} from '../../types';
+
+export type ModelSubTab = 'presets' | 'keys' | 'llm' | 'vlm' | 'stt' | 'tts';
 
 interface Props {
+  subTab: ModelSubTab;
+  onSubTabChange: (next: ModelSubTab) => void;
   draft: AppConfig;
   presets: Record<string, ProviderPreset>;
-  testing: boolean;
+  comboPresets: ComboPreset[];
+  ttsVoices: TtsVoice[];
+  ttsVoicesRu: TtsVoice[];
+  deepseekTtsVoices: TtsVoice[];
+  doubaoTtsVoicesV3: TtsVoice[];
+  doubaoTtsVoicesV2: TtsVoice[];
+  doubaoTtsResources: TtsVoice[];
+  testingProvider: string | null;
+  testingStt: boolean;
+  testingTts: boolean;
   onChange: (next: AppConfig) => void;
   onApplyPreset: (key: string) => void;
-  onTestApi: () => void;
+  onApplyCombo: (combo: ComboPreset) => void;
+  onTestProvider: (providerId: string, modelOverride?: string, capability?: 'llm' | 'vlm') => void;
+  onTestStt: () => void;
+  onTestTts: () => void;
 }
 
-const OVERRIDE_MODULES = [
-  ['vlm_override', '独立配置：视觉 OCR 翻译 (P1)'],
-  ['stt_override', '独立配置：语音识别 STT (P2 / P3)'],
-  ['llm_override', '独立配置：文本翻译 LLM (P4)'],
-] as const;
+function shortProviderLabel(presets: Record<string, ProviderPreset>, pid: string): string {
+  const full = presets[pid]?.name || pid || 'DeepSeek';
+  return full.split('(')[0].trim();
+}
+
+function inferSttMode(
+  providerId: string,
+  modelId: string,
+  preset?: ProviderPreset
+): 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions' {
+  const low = (modelId || '').toLowerCase();
+  if (providerId === 'doubao_speech') return 'doubao_asr';
+  if (providerId === 'deepseek') return 'deepseek_asr';
+  const matchedOpt = preset?.recommended_stt?.find((o) => o.model === modelId);
+  if (matchedOpt) return matchedOpt.mode;
+  if (
+    providerId === 'dashscope' ||
+    providerId === 'gemini' ||
+    low.includes('omni') ||
+    low.includes('gemini-') ||
+    low.includes('gpt-4o-audio')
+  ) {
+    return 'chat_audio';
+  }
+  return preset?.stt_mode || 'transcriptions';
+}
 
 export function ApiTab({
+  subTab,
+  onSubTabChange,
   draft,
   presets,
-  testing,
+  comboPresets,
+  ttsVoices,
+  ttsVoicesRu,
+  deepseekTtsVoices,
+  doubaoTtsVoicesV3,
+  doubaoTtsVoicesV2,
+  doubaoTtsResources,
+  testingProvider,
+  testingStt,
+  testingTts,
   onChange,
   onApplyPreset,
-  onTestApi,
+  onApplyCombo,
+  onTestProvider,
+  onTestStt,
+  onTestTts,
 }: Props) {
-  const [showKey, setShowKey] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(
-    draft.api.vlm_override.enabled ||
-    draft.api.stt_override.enabled ||
-    draft.api.llm_override.enabled
+  const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
+  const [missingKeyPrompt, setMissingKeyPrompt] = useState<{
+    title: string;
+    missingProviders: string[];
+  } | null>(null);
+  const [highlightedProviders, setHighlightedProviders] = useState<string[]>([]);
+
+  const providerEntries = Object.entries(presets);
+  const llmVlmEntries = providerEntries.filter(([, meta]) => meta.supports_llm !== false);
+  const sttEntries = providerEntries.filter(
+    ([pid, meta]) => meta.supports_stt !== false || pid === (draft.api.stt_provider || draft.api.preset)
   );
+  const providersMap = draft.api.providers || {};
+  const hasProviderKey = (pid: string): boolean => {
+    if (Boolean(providersMap[pid]?.api_key?.trim())) return true;
+    if (pid === 'doubao_speech' && Boolean(draft.voice_out.doubao_tts_access_key?.trim())) return true;
+    return false;
+  };
 
-  return (
-    <>
-      <div>
-        <label className="block text-slate-300 font-semibold mb-2">
-          一键选择国内直连厂商预设
-        </label>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          {Object.entries(presets).map(([key, p]) => (
-            <button
-              key={key}
-              onClick={() => onApplyPreset(key)}
-              className={`text-left rounded-lg border p-2.5 transition ${draft.api.preset === key
-                  ? 'border-cyan-400 bg-cyan-500/10'
-                  : 'border-slate-800 bg-slate-950/60 hover:border-slate-600'
-                }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-slate-100">{p.name}</span>
-                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-cyan-300">
-                  {p.badge}
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-400 mt-1 leading-snug">{p.description}</p>
-            </button>
-          ))}
-        </div>
-      </div>
+  const configuredCount = providerEntries.filter(([pid]) => hasProviderKey(pid)).length;
+  const effLlmProv = draft.api.llm_provider || draft.api.preset || 'deepseek';
+  const effVlmProv = draft.api.vlm_provider || draft.api.preset || 'deepseek';
+  const effSttProv = draft.api.stt_provider || draft.api.preset || 'deepseek';
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div className="sm:col-span-2">
-          <div className="flex items-center justify-between mb-1">
-            <label className="text-slate-300 font-medium">
-              API Key（保存在本机 <code className="text-slate-400">data/config.json</code>）
-            </label>
-            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-300">
-              <Lock className="h-3 w-3" />
-              Windows DPAPI 本地加密存储
-            </span>
-          </div>
-          <div className="flex gap-2">
-            <div className="relative flex-1">
-              <input
-                type={showKey ? 'text' : 'password'}
-                value={draft.api.api_key}
-                onChange={(e) =>
-                  onChange({ ...draft, api: { ...draft.api, api_key: e.target.value } })
-                }
-                placeholder="粘贴你的 sk-xxxx API Key"
-                className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 pr-9 text-slate-100 font-mono focus:border-cyan-500 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => setShowKey((v) => !v)}
-                className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-200"
-              >
-                {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={onTestApi}
-              disabled={testing || !draft.api.api_key.trim()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40"
-            >
-              {testing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <CheckCircle2 className="h-3.5 w-3.5" />
-              )}
-              测试连通
-            </button>
-          </div>
-          {draft.api.api_key.includes('****') && (
-            <p className="mt-1 text-[11px] text-emerald-400/80">
-              已安全脱敏显示当前密钥；不修改此栏将保留原有加密 Key，如需更换请直接粘贴新 Key。
-            </p>
-          )}
-        </div>
+  const updateProviderCred = (
+    pid: string,
+    patch: { base_url?: string; api_key?: string; app_id?: string; auth_mode?: 'api_key' | 'legacy_app' }
+  ) => {
+    const prevCred = providersMap[pid] || {
+      base_url: presets[pid]?.base_url || '',
+      api_key: '',
+      app_id: '',
+      auth_mode: 'api_key',
+    };
+    const nextCred = { ...prevCred, ...patch };
+    const nextApi = {
+      ...draft.api,
+      providers: {
+        ...providersMap,
+        [pid]: nextCred,
+      },
+    };
+    // Keep top-level legacy mirror in sync when editing the primary preset's key
+    if (pid === draft.api.preset) {
+      if (patch.api_key !== undefined) nextApi.api_key = patch.api_key;
+      if (patch.base_url !== undefined) nextApi.base_url = patch.base_url;
+    }
+    const nextVoiceOut = { ...draft.voice_out };
+    if (pid === 'doubao_speech') {
+      if (patch.api_key !== undefined) nextVoiceOut.doubao_tts_access_key = patch.api_key;
+      if (patch.app_id !== undefined) nextVoiceOut.doubao_tts_app_id = patch.app_id;
+      if (patch.auth_mode !== undefined) nextVoiceOut.doubao_tts_auth_mode = patch.auth_mode;
+    }
+    onChange({ ...draft, api: nextApi, voice_out: nextVoiceOut });
+  };
 
-        <div className="sm:col-span-2">
-          <label className="block text-slate-400 mb-1">Base URL (OpenAI 兼容地址)</label>
-          <input
-            type="text"
-            value={draft.api.base_url}
-            onChange={(e) =>
-              onChange({ ...draft, api: { ...draft.api, base_url: e.target.value } })
-            }
-            className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-200 font-mono focus:border-cyan-500 focus:outline-none"
-          />
-        </div>
+  const renderModelSelector = (opts: {
+    label: string;
+    providerId: string;
+    value: string;
+    builtinOptions: Array<{ id: string; label?: string }>;
+    accentRing: string;
+    onSelectModel: (modelId: string) => void;
+    actionButton?: React.ReactNode;
+  }) => {
+    const {
+      label,
+      providerId,
+      value,
+      builtinOptions,
+      accentRing,
+      onSelectModel,
+      actionButton,
+    } = opts;
+    const isKnown = builtinOptions.some((o) => o.id === value);
+    const docsUrl = presets[providerId]?.docs_url || '';
 
-        <div>
-          <label className="block text-slate-400 mb-1">视觉 OCR 翻译模型 (P1)</label>
-          <input
-            type="text"
-            value={draft.api.vlm_model}
-            onChange={(e) =>
-              onChange({ ...draft, api: { ...draft.api, vlm_model: e.target.value } })
-            }
-            className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-200 font-mono"
-          />
-        </div>
-
-        <div>
-          <label className="block text-slate-400 mb-1">高速文本翻译模型 (P4 / 字幕润色)</label>
-          <input
-            type="text"
-            value={draft.api.llm_model}
-            onChange={(e) =>
-              onChange({ ...draft, api: { ...draft.api, llm_model: e.target.value } })
-            }
-            className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-200 font-mono"
-          />
-        </div>
-
-        <div>
-          <label className="block text-slate-400 mb-1">语音识别接口协议 (P2 / P3)</label>
+    return (
+      <div className="space-y-1.5">
+        <label className="block text-slate-300 font-medium">{label}</label>
+        <div className="flex flex-wrap gap-2">
           <select
-            value={draft.api.stt_mode}
-            onChange={(e) =>
-              onChange({
-                ...draft,
-                api: {
-                  ...draft.api,
-                  stt_mode: e.target.value as 'deepseek_asr' | 'chat_audio' | 'transcriptions',
-                },
-              })
-            }
-            className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-200"
+            value={value || builtinOptions[0]?.id || ''}
+            onChange={(e) => onSelectModel(e.target.value)}
+            className={`flex-1 min-w-[200px] rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100 font-mono text-xs focus:outline-none ${accentRing}`}
           >
-            <option value="deepseek_asr">DeepSeek 官方语音识别（推荐：/tools/asr，一个 Key 全通）</option>
-            <option value="chat_audio">多模态直听一步翻译（推荐百炼 qwen-omni-turbo）</option>
-            <option value="transcriptions">标准 /audio/transcriptions（推荐硅基流动 SenseVoiceSmall）</option>
+            {builtinOptions.length > 0 && (
+              <optgroup label="内置推荐模型">
+                {builtinOptions.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label || opt.id}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {!isKnown && value && (
+              <option value={value}>{value} (当前配置)</option>
+            )}
           </select>
-        </div>
 
-        <div>
-          <label className="block text-slate-400 mb-1">语音识别模型名</label>
-          <input
-            type="text"
-            value={draft.api.stt_model}
-            onChange={(e) =>
-              onChange({ ...draft, api: { ...draft.api, stt_model: e.target.value } })
-            }
-            className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-200 font-mono"
-          />
+          {docsUrl && (
+            <a
+              href={docsUrl}
+              target="_blank"
+              rel="noreferrer"
+              title={`前往 ${shortProviderLabel(presets, providerId)} 平台查看可用模型`}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800/90 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:border-cyan-400 hover:text-cyan-200 shrink-0 transition"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              前往平台
+            </a>
+          )}
+
+          {actionButton}
         </div>
       </div>
+    );
+  };
 
-      {/* Advanced Per-Module Overrides */}
-      <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3">
+  const navItems: Array<{
+    id: ModelSubTab;
+    label: string;
+    sub: string;
+    icon: React.ReactNode;
+    accent: string;
+  }> = [
+    {
+      id: 'presets',
+      label: '一键厂商预设',
+      sub: `${comboPresets.length}套方案 · ${providerEntries.length}厂商`,
+      icon: <Layers className="h-3.5 w-3.5" />,
+      accent: 'text-cyan-300 border-cyan-500/40 bg-cyan-500/15',
+    },
+    {
+      id: 'keys',
+      label: 'API Key 管理',
+      sub: `已配 ${configuredCount}/${providerEntries.length} 家`,
+      icon: <KeyRound className="h-3.5 w-3.5" />,
+      accent: 'text-emerald-300 border-emerald-500/40 bg-emerald-500/15',
+    },
+    {
+      id: 'llm',
+      label: '文本模型设置',
+      sub: `${shortProviderLabel(presets, effLlmProv)} · ${draft.api.llm_model}`,
+      icon: <MessageSquareText className="h-3.5 w-3.5" />,
+      accent: 'text-amber-300 border-amber-500/40 bg-amber-500/15',
+    },
+    {
+      id: 'vlm',
+      label: '视觉模型设置',
+      sub:
+        draft.screen_ocr.ocr_engine === 'local_ocr'
+          ? '本地去重 (0费用)'
+          : `${shortProviderLabel(presets, effVlmProv)} · ${draft.api.vlm_model}`,
+      icon: <ScanEye className="h-3.5 w-3.5" />,
+      accent: 'text-sky-300 border-sky-500/40 bg-sky-500/15',
+    },
+    {
+      id: 'stt',
+      label: '语音识别设置',
+      sub: `${shortProviderLabel(presets, effSttProv)} · ${draft.api.stt_model}`,
+      icon: <Mic className="h-3.5 w-3.5" />,
+      accent: 'text-violet-300 border-violet-500/40 bg-violet-500/15',
+    },
+    {
+      id: 'tts',
+      label: '语音合成设置',
+      sub:
+        draft.voice_out.tts_engine === 'deepseek_tts'
+          ? `DeepSeek · ${draft.voice_out.deepseek_tts_voice}`
+          : draft.voice_out.tts_engine === 'doubao_tts'
+            ? `豆包语音 · ${draft.voice_out.doubao_tts_resource_id}`
+            : 'Edge-TTS (免费)',
+      icon: <Volume2 className="h-3.5 w-3.5" />,
+      accent: 'text-rose-300 border-rose-500/40 bg-rose-500/15',
+    },
+  ];
+
+  const renderMissingKeyBanner = (pid: string, label: string) => {
+    if (hasProviderKey(pid)) return null;
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+        <div className="flex items-center gap-1.5">
+          <AlertCircle className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+          <span>
+            当前选定的 <strong>{label}</strong> 尚未填写 API Key
+          </span>
+        </div>
         <button
           type="button"
-          onClick={() => setShowAdvanced((v) => !v)}
-          className="text-cyan-300 font-medium hover:underline"
+          onClick={() => onSubTabChange('keys')}
+          className="rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 font-semibold text-amber-100 hover:bg-amber-500/30 shrink-0 transition"
         >
-          {showAdvanced
-            ? '▼ 收起高级混搭设置'
-            : '▶ 高级：不同模块混搭不同厂商 API（如 硅基流动语音 + DeepSeek 翻译）'}
+          去填 Key →
         </button>
-        {showAdvanced && (
-          <div className="mt-3 space-y-3">
-            {OVERRIDE_MODULES.map(([field, title]) => {
-              const ov = draft.api[field];
-              return (
-                <div
-                  key={field}
-                  className="rounded border border-slate-800 bg-slate-900/70 p-2.5 space-y-2"
-                >
-                  <label className="flex items-center gap-2 font-medium text-slate-200">
-                    <input
-                      type="checkbox"
-                      checked={ov.enabled}
-                      onChange={(e) =>
-                        onChange({
-                          ...draft,
-                          api: {
-                            ...draft.api,
-                            [field]: { ...ov, enabled: e.target.checked },
-                          },
-                        })
-                      }
-                    />
-                    {title}
-                  </label>
-                  {ov.enabled && (
-                    <div className="space-y-2">
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <input
-                          placeholder="Base URL"
-                          value={ov.base_url}
-                          onChange={(e) =>
-                            onChange({
-                              ...draft,
-                              api: {
-                                ...draft.api,
-                                [field]: { ...ov, base_url: e.target.value },
-                              },
-                            })
-                          }
-                          className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-200"
-                        />
-                        <input
-                          type="password"
-                          placeholder="独立 API Key"
-                          value={ov.api_key}
-                          onChange={(e) =>
-                            onChange({
-                              ...draft,
-                              api: {
-                                ...draft.api,
-                                [field]: { ...ov, api_key: e.target.value },
-                              },
-                            })
-                          }
-                          className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-200"
-                        />
-                        <input
-                          placeholder="模型名称"
-                          value={ov.model}
-                          onChange={(e) =>
-                            onChange({
-                              ...draft,
-                              api: {
-                                ...draft.api,
-                                [field]: { ...ov, model: e.target.value },
-                              },
-                            })
-                          }
-                          className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-200"
-                        />
+      </div>
+    );
+  };
+
+  return (
+    <div className="flex flex-col sm:flex-row gap-4 min-h-[430px]">
+      {/* Left Vertical Sub-Navigation */}
+      <nav className="sm:w-44 shrink-0 flex sm:flex-col gap-1 overflow-x-auto sm:overflow-x-visible pb-1 sm:pb-0 sm:border-r sm:border-slate-800 sm:pr-3">
+        {navItems.map((item) => {
+          const active = subTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onSubTabChange(item.id)}
+              className={`text-left rounded-lg border px-2.5 py-2 transition shrink-0 sm:shrink ${
+                active
+                  ? item.accent
+                  : 'border-transparent bg-slate-950/40 text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                {item.icon}
+                <span>{item.label}</span>
+              </div>
+              <div className="mt-0.5 text-[10px] opacity-80 truncate font-mono">{item.sub}</div>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Right Content Area */}
+      <div className="flex-1 min-w-0 space-y-4">
+        {/* 1. Presets */}
+        {subTab === 'presets' && (
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                  实战混搭推荐方案（只切换路由与模型，保留已填的各家 Key）
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {comboPresets.map((c) => {
+                  const involvedProviders = Array.from(
+                    new Set([
+                      c.llm_provider,
+                      c.vlm_provider,
+                      c.stt_provider,
+                      ...(c.tts_engine === 'deepseek_tts' ? ['deepseek'] : []),
+                    ])
+                  );
+                  const missing = involvedProviders.filter((pid) => !hasProviderKey(pid));
+                  const canApply = missing.length === 0;
+                  const providerChain = Array.from(
+                    new Set([c.llm_provider, c.vlm_provider, c.stt_provider])
+                  )
+                    .map((pid) => shortProviderLabel(presets, pid))
+                    .join(' + ');
+                  const isActive =
+                    canApply &&
+                    effLlmProv === c.llm_provider &&
+                    draft.api.llm_model === c.llm_model &&
+                    effVlmProv === c.vlm_provider &&
+                    draft.api.vlm_model === c.vlm_model &&
+                    effSttProv === c.stt_provider &&
+                    draft.api.stt_model === c.stt_model &&
+                    draft.voice_out.tts_engine === c.tts_engine;
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => {
+                        if (!canApply) {
+                          setMissingKeyPrompt({ title: c.name, missingProviders: missing });
+                          return;
+                        }
+                        onApplyCombo(c);
+                      }}
+                      className={`text-left rounded-lg border p-2.5 transition space-y-1.5 ${
+                        isActive
+                          ? 'border-amber-400 bg-amber-500/10'
+                          : canApply
+                            ? 'border-slate-800 bg-slate-950/60 hover:border-slate-600'
+                            : 'border-slate-800/80 bg-slate-950/40 opacity-85 hover:border-amber-500/45'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-100">{c.name}</span>
+                        <span className="rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-[10px] text-amber-200 shrink-0">
+                          {c.badge}
+                        </span>
                       </div>
-                      {field === 'stt_override' && (
-                        <div className="flex items-center gap-2">
-                          <span className="text-[11px] text-slate-400 shrink-0">
-                            独立语音协议:
+                      <p className="text-[11px] text-slate-400 leading-snug">{c.description}</p>
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] pt-0.5">
+                        <span className="font-mono text-slate-500">
+                          {providerChain} + {c.tts_engine === 'deepseek_tts' ? 'DS TTS' : 'Edge TTS'}
+                        </span>
+                        {canApply ? (
+                          <span className="text-emerald-300">✓ Key 已备齐</span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-amber-300 font-medium">
+                            <Lock className="h-2.5 w-2.5" />
+                            缺 {missing.map((p) => shortProviderLabel(presets, p)).join('/')} Key
                           </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2 pt-1 border-t border-slate-800/80">
+              <div className="font-semibold text-slate-200">
+                单厂商全家桶预设（一键把文本 / 视觉 / 语音全部切到同一家）
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {llmVlmEntries.map(([key, p]) => {
+                  const hasKey = hasProviderKey(key);
+                  const active =
+                    hasKey &&
+                    draft.api.preset === key &&
+                    effLlmProv === key &&
+                    effVlmProv === key &&
+                    effSttProv === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => {
+                        if (!hasKey) {
+                          setMissingKeyPrompt({ title: p.name, missingProviders: [key] });
+                          return;
+                        }
+                        onApplyPreset(key);
+                      }}
+                      className={`text-left rounded-lg border p-2.5 transition ${
+                        active
+                          ? 'border-cyan-400 bg-cyan-500/10'
+                          : hasKey
+                            ? 'border-slate-800 bg-slate-950/60 hover:border-slate-600'
+                            : 'border-slate-800/80 bg-slate-950/40 opacity-85 hover:border-amber-500/45'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-100 truncate">{p.name}</span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] shrink-0 ${
+                            hasKey
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-amber-500/10 text-amber-300 border border-amber-500/25'
+                          }`}
+                        >
+                          {!hasKey && <Lock className="h-2.5 w-2.5" />}
+                          {hasKey ? '✓ 已配 Key' : `未配 Key · ${p.badge}`}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-1 leading-snug">{p.description}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 2. Multi-Provider API Key Vault */}
+        {subTab === 'keys' && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2">
+              <div className="text-[11px] text-emerald-200/90">
+                支持同时保存多家厂商密钥，切换方案或混搭模型时<strong>互不影响、不覆盖</strong>。
+              </div>
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-300 shrink-0">
+                <Lock className="h-3 w-3" />
+                Windows DPAPI 本地加密
+              </span>
+            </div>
+
+            <div className="space-y-2.5">
+              {providerEntries.map(([pid, meta]) => {
+                const rawCred = providersMap[pid] || {
+                  base_url: meta.base_url,
+                  api_key: '',
+                  app_id: '',
+                };
+                const cred =
+                  pid === 'doubao_speech'
+                    ? {
+                        ...rawCred,
+                        api_key: rawCred.api_key || draft.voice_out.doubao_tts_access_key || '',
+                        app_id: rawCred.app_id || draft.voice_out.doubao_tts_app_id || '',
+                      }
+                    : rawCred;
+                const configured = hasProviderKey(pid);
+                const needsAttention = !configured && highlightedProviders.includes(pid);
+                const revealed = Boolean(revealedKeys[pid]);
+                const isTesting = testingProvider === pid;
+                return (
+                  <div
+                    key={pid}
+                    className={`rounded-lg border p-3 space-y-2 transition ${
+                      needsAttention
+                        ? 'border-amber-400 bg-amber-500/10 ring-1 ring-amber-400/40'
+                        : configured
+                          ? 'border-emerald-500/30 bg-slate-950/75'
+                          : 'border-slate-800 bg-slate-950/50'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            configured
+                              ? 'bg-emerald-400'
+                              : needsAttention
+                                ? 'bg-amber-400 animate-pulse'
+                                : 'bg-slate-600'
+                          }`}
+                        />
+                        <span className="font-semibold text-slate-100">{meta.name}</span>
+                        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                          {meta.badge}
+                        </span>
+                        {needsAttention && (
+                          <span className="rounded bg-amber-500/20 border border-amber-400/50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                            待填写
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {meta.docs_url && (
+                          <a
+                            href={meta.docs_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 text-[10px] text-slate-400 hover:text-cyan-300"
+                          >
+                            控制台
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                        )}
+                        {pid === 'doubao_speech' ? (
+                          <button
+                            type="button"
+                            onClick={() => onSubTabChange('tts')}
+                            className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 transition"
+                          >
+                            去 TTS 试听验证 →
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onTestProvider(pid)}
+                            disabled={isTesting || !cred.api_key.trim()}
+                            className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 transition"
+                          >
+                            {isTesting ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="h-3 w-3" />
+                            )}
+                            测试连通
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-slate-400 leading-snug">{meta.description}</p>
+
+                    {meta.requires_app_id && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-400">控制台鉴权方式：</span>
+                        <div className="flex rounded-md border border-slate-700 bg-slate-900 p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => updateProviderCred(pid, { auth_mode: 'api_key' })}
+                            className={`px-2 py-0.5 rounded transition ${
+                              (cred.auth_mode || draft.voice_out.doubao_tts_auth_mode || 'api_key') === 'api_key'
+                                ? 'bg-amber-500/25 text-amber-200 font-semibold'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            新版 API Key (推荐 · X-Api-Key)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => updateProviderCred(pid, { auth_mode: 'legacy_app' })}
+                            className={`px-2 py-0.5 rounded transition ${
+                              (cred.auth_mode || draft.voice_out.doubao_tts_auth_mode) === 'legacy_app'
+                                ? 'bg-slate-700 text-slate-100 font-semibold'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            旧版 App ID + Access Token
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div
+                      className={`grid grid-cols-1 gap-2 ${
+                        meta.requires_app_id &&
+                        (cred.auth_mode || draft.voice_out.doubao_tts_auth_mode) === 'legacy_app'
+                          ? 'sm:grid-cols-3'
+                          : 'sm:grid-cols-2'
+                      }`}
+                    >
+                      {meta.requires_app_id &&
+                        (cred.auth_mode || draft.voice_out.doubao_tts_auth_mode) === 'legacy_app' && (
+                          <input
+                            type="text"
+                            value={cred.app_id || ''}
+                            onChange={(e) => updateProviderCred(pid, { app_id: e.target.value })}
+                            placeholder="填入旧版控制台 App ID"
+                            className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono text-[11px] focus:border-amber-400 focus:outline-none"
+                          />
+                        )}
+                      <div className="relative">
+                        <input
+                          type={revealed ? 'text' : 'password'}
+                          value={cred.api_key}
+                          onChange={(e) => updateProviderCred(pid, { api_key: e.target.value })}
+                          placeholder={
+                            meta.requires_app_id
+                              ? (cred.auth_mode || draft.voice_out.doubao_tts_auth_mode) === 'legacy_app'
+                                ? '填入旧版 Access Token'
+                                : '填入新版控制台 API Key (X-Api-Key)'
+                              : `填入 ${shortProviderLabel(presets, pid)} API Key`
+                          }
+                          className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 pr-8 text-slate-100 font-mono text-[11px] focus:border-cyan-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRevealedKeys((prev) => ({ ...prev, [pid]: !prev[pid] }))
+                          }
+                          className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
+                          title={revealed ? '隐藏密钥' : '显示密钥'}
+                        >
+                          {revealed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+
+                      <div className="flex gap-1">
+                        <input
+                          type="text"
+                          value={cred.base_url}
+                          onChange={(e) => updateProviderCred(pid, { base_url: e.target.value })}
+                          placeholder={meta.base_url}
+                          className="flex-1 min-w-0 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-300 font-mono text-[11px] focus:border-cyan-500 focus:outline-none"
+                        />
+                        {cred.base_url !== meta.base_url && (
+                          <button
+                            type="button"
+                            onClick={() => updateProviderCred(pid, { base_url: meta.base_url })}
+                            title="恢复默认 Base URL"
+                            className="px-2 rounded-md border border-slate-700 bg-slate-800 text-slate-400 hover:text-slate-200"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 3. LLM Text Model */}
+        {subTab === 'llm' && (
+          <div className="space-y-3">
+            <div className="rounded-lg border border-amber-500/25 bg-slate-950/60 p-3 space-y-3">
+              <div>
+                <div className="font-semibold text-amber-200">文本翻译大模型 (LLM)</div>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  负责 <strong>P1 本地 OCR 提取文字后的翻译</strong>、<strong>P2/P3 语音文本互译</strong>、以及 <strong>P4 快捷文字</strong>。
+                </p>
+              </div>
+
+              {renderMissingKeyBanner(effLlmProv, shortProviderLabel(presets, effLlmProv))}
+
+              <div>
+                <label className="block text-slate-300 font-medium mb-1">选择文本模型厂商</label>
+                <select
+                  value={effLlmProv}
+                  onChange={(e) => {
+                    const pid = e.target.value;
+                    const recModel = presets[pid]?.llm_model || draft.api.llm_model;
+                    onChange({
+                      ...draft,
+                      api: {
+                        ...draft.api,
+                        llm_provider: pid,
+                        llm_model: recModel,
+                      },
+                    });
+                  }}
+                  className="w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100"
+                >
+                  {llmVlmEntries.map(([pid, p]) => (
+                    <option key={pid} value={pid}>
+                      {hasProviderKey(pid) ? '✓ [已配Key] ' : '○ [未配Key] '}
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {renderModelSelector({
+                label: '文本模型 ID',
+                providerId: effLlmProv,
+                value: draft.api.llm_model,
+                builtinOptions: (presets[effLlmProv]?.recommended_llm || []).map((m) => {
+                  const note = presets[effLlmProv]?.model_notes?.[m];
+                  return { id: m, label: note ? `${m}（${note}）` : m };
+                }),
+                accentRing: 'focus:border-amber-400',
+                onSelectModel: (m) =>
+                  onChange({ ...draft, api: { ...draft.api, llm_model: m } }),
+                actionButton: (
+                  <button
+                    type="button"
+                    onClick={() => onTestProvider(effLlmProv, draft.api.llm_model, 'llm')}
+                    disabled={testingProvider === effLlmProv || !hasProviderKey(effLlmProv)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 shrink-0"
+                  >
+                    {testingProvider === effLlmProv ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                    )}
+                    测试当前文本模型
+                  </button>
+                ),
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 4. VLM Vision Model */}
+        {subTab === 'vlm' && (
+          <div className="space-y-3">
+            <div className="rounded-lg border border-sky-500/25 bg-slate-950/60 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-sky-200">视觉识图模型 (P1 VLM)</div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    开启「本地去重」时 0 视觉费用；切换到「云端识图」时直接把截图发给此处选定的视觉模型。
+                  </p>
+                </div>
+                <div className="flex rounded-md border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        screen_ocr: { ...draft.screen_ocr, ocr_engine: 'local_ocr' },
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded transition ${
+                      draft.screen_ocr.ocr_engine === 'local_ocr'
+                        ? 'bg-emerald-500/25 text-emerald-200 font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    本地去重 (推荐 · 0费)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        screen_ocr: { ...draft.screen_ocr, ocr_engine: 'vlm' },
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded transition ${
+                      draft.screen_ocr.ocr_engine === 'vlm'
+                        ? 'bg-sky-500/25 text-sky-200 font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    云端视觉识图
+                  </button>
+                </div>
+              </div>
+
+              {renderMissingKeyBanner(effVlmProv, shortProviderLabel(presets, effVlmProv))}
+
+              <div>
+                <label className="block text-slate-300 font-medium mb-1">选择视觉模型厂商</label>
+                <select
+                  value={effVlmProv}
+                  onChange={(e) => {
+                    const pid = e.target.value;
+                    const recModel = presets[pid]?.vlm_model || draft.api.vlm_model;
+                    onChange({
+                      ...draft,
+                      api: {
+                        ...draft.api,
+                        vlm_provider: pid,
+                        vlm_model: recModel,
+                      },
+                    });
+                  }}
+                  className="w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100"
+                >
+                  {llmVlmEntries.map(([pid, p]) => (
+                    <option key={pid} value={pid}>
+                      {hasProviderKey(pid) ? '✓ [已配Key] ' : '○ [未配Key] '}
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {renderModelSelector({
+                label: '视觉模型 ID',
+                providerId: effVlmProv,
+                value: draft.api.vlm_model,
+                builtinOptions: (presets[effVlmProv]?.recommended_vlm || []).map((m) => {
+                  const note = presets[effVlmProv]?.model_notes?.[m];
+                  return { id: m, label: note ? `${m}（${note}）` : m };
+                }),
+                accentRing: 'focus:border-sky-400',
+                onSelectModel: (m) =>
+                  onChange({ ...draft, api: { ...draft.api, vlm_model: m } }),
+                actionButton: (
+                  <button
+                    type="button"
+                    onClick={() => onTestProvider(effVlmProv, draft.api.vlm_model, 'vlm')}
+                    disabled={testingProvider === effVlmProv || !hasProviderKey(effVlmProv)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 shrink-0"
+                  >
+                    {testingProvider === effVlmProv ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                    )}
+                    测试视觉模型
+                  </button>
+                ),
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 5. STT Speech Recognition */}
+        {subTab === 'stt' && (
+          <div className="space-y-3">
+            <div className="rounded-lg border border-violet-500/25 bg-slate-950/60 p-3 space-y-3">
+              <div>
+                <div className="font-semibold text-violet-200">语音识别模型 (P2 / P3 STT)</div>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  负责 <strong>P2 队友英/俄语音转字幕</strong> 与 <strong>P3 你说中文转外语报点</strong>。强烈建议混搭硅基流动免费{' '}
+                  <code className="text-emerald-300">SenseVoiceSmall</code> 或百炼{' '}
+                  <code className="text-cyan-300">qwen-omni-turbo</code>。
+                </p>
+              </div>
+
+              {renderMissingKeyBanner(effSttProv, shortProviderLabel(presets, effSttProv))}
+
+              {effSttProv === 'volcengine' && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  <span>
+                    豆包语音识别 (ASR) 请走独立的 <strong>火山豆包语音 (OpenSpeech)</strong>，火山方舟不支持语音识别。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        api: {
+                          ...draft.api,
+                          stt_provider: 'doubao_speech',
+                          stt_mode: 'doubao_asr',
+                          stt_model: presets.doubao_speech?.stt_model || 'volc.seedasr.sauc.duration',
+                        },
+                      })
+                    }
+                    className="rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 font-semibold text-amber-100 hover:bg-amber-500/30 shrink-0"
+                  >
+                    一键切到豆包语音 →
+                  </button>
+                </div>
+              )}
+
+              {effSttProv === 'doubao_speech' && (
+                <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-[11px] text-cyan-100 leading-relaxed">
+                  默认使用 <strong>豆包流式语音识别 2.0 一句话识别</strong>{' '}
+                  (<code className="text-cyan-200">wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream</code>)，支持中/英/俄自动语种识别；请在下方选择与控制台已开通一致的资源 ID（小时版{' '}
+                  <code className="text-cyan-200">volc.seedasr.sauc.duration</code> 或并发版{' '}
+                  <code className="text-cyan-200">volc.seedasr.sauc.concurrent</code>）。
+                </div>
+              )}
+
+              <div>
+                <label className="block text-slate-300 font-medium mb-1">选择语音识别厂商</label>
+                <select
+                  value={effSttProv}
+                  onChange={(e) => {
+                    const pid = e.target.value;
+                    const meta = presets[pid];
+                    const nextModel = meta?.stt_model || draft.api.stt_model;
+                    onChange({
+                      ...draft,
+                      api: {
+                        ...draft.api,
+                        stt_provider: pid,
+                        stt_mode: inferSttMode(pid, nextModel, meta),
+                        stt_model: nextModel,
+                      },
+                    });
+                  }}
+                  className="w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100"
+                >
+                  {sttEntries.map(([pid, p]) => (
+                    <option key={pid} value={pid}>
+                      {hasProviderKey(pid) ? '✓ [已配Key] ' : '○ [未配Key] '}
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {renderModelSelector({
+                label: '语音识别模型 / 资源 ID',
+                providerId: effSttProv,
+                value: draft.api.stt_model,
+                builtinOptions: (presets[effSttProv]?.recommended_stt || []).map((opt) => ({
+                  id: opt.model,
+                  label: opt.note ? `${opt.model} · ${opt.note}` : opt.model,
+                })),
+                accentRing: 'focus:border-violet-400',
+                onSelectModel: (m) =>
+                  onChange({
+                    ...draft,
+                    api: {
+                      ...draft.api,
+                      stt_model: m,
+                      stt_mode: inferSttMode(effSttProv, m, presets[effSttProv]),
+                    },
+                  }),
+                actionButton: (
+                  <button
+                    type="button"
+                    onClick={onTestStt}
+                    disabled={testingStt || !hasProviderKey(effSttProv)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-violet-500/40 bg-violet-500/15 px-3 py-1.5 font-semibold text-violet-200 hover:bg-violet-500/25 disabled:opacity-40 shrink-0"
+                  >
+                    {testingStt ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                    )}
+                    测试识别模型
+                  </button>
+                ),
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 6. TTS Voice Synthesis */}
+        {subTab === 'tts' && (
+          <div className="space-y-3">
+            <div className="rounded-lg border border-rose-500/25 bg-slate-950/60 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-rose-200 flex items-center gap-1.5">
+                    <AudioLines className="h-4 w-4" />
+                    语音合成引擎与音色 (P3 / P4 TTS)
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    DeepSeek TTS 可直接复用密钥池里的 DeepSeek Key；也可选择火山引擎豆包大模型 TTS 或免费 Edge-TTS。
+                  </p>
+                </div>
+                <div className="flex flex-wrap rounded-md border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        voice_out: { ...draft.voice_out, tts_engine: 'deepseek_tts' },
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded transition ${
+                      draft.voice_out.tts_engine === 'deepseek_tts'
+                        ? 'bg-cyan-500/25 text-cyan-200 font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    DeepSeek 官方 TTS（稳定）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        voice_out: { ...draft.voice_out, tts_engine: 'doubao_tts' },
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded transition ${
+                      draft.voice_out.tts_engine === 'doubao_tts'
+                        ? 'bg-amber-500/25 text-amber-200 font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    火山豆包语音 TTS（拟真）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        voice_out: { ...draft.voice_out, tts_engine: 'edge_tts' },
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded transition ${
+                      draft.voice_out.tts_engine === 'edge_tts'
+                        ? 'bg-violet-500/25 text-violet-200 font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Edge-TTS（免费）
+                  </button>
+                </div>
+              </div>
+
+              {draft.voice_out.tts_engine === 'deepseek_tts' &&
+                renderMissingKeyBanner('deepseek', 'DeepSeek (用于官方 TTS)')}
+
+              {draft.voice_out.tts_engine === 'deepseek_tts' ? (
+                <div className="flex gap-2">
+                  <select
+                    value={draft.voice_out.deepseek_tts_voice}
+                    onChange={(e) =>
+                      onChange({
+                        ...draft,
+                        voice_out: {
+                          ...draft.voice_out,
+                          deepseek_tts_voice: e.target.value as 'tide' | 'stella',
+                        },
+                      })
+                    }
+                    className="flex-1 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
+                  >
+                    {deepseekTtsVoices.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={onTestTts}
+                    disabled={testingTts}
+                    className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-3.5 py-1.5 font-semibold text-violet-200 hover:bg-violet-500/25 shrink-0"
+                  >
+                    {testingTts ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" />
+                    )}
+                    试听效果
+                  </button>
+                </div>
+              ) : draft.voice_out.tts_engine === 'doubao_tts' ? (
+                (() => {
+                  const dsCred = providersMap['doubao_speech'] || {
+                    base_url: presets['doubao_speech']?.base_url || 'https://openspeech.bytedance.com',
+                    api_key: '',
+                    app_id: '',
+                    auth_mode: 'api_key',
+                  };
+                  const effAuthMode =
+                    draft.voice_out.doubao_tts_auth_mode || dsCred.auth_mode || 'api_key';
+                  const effAppId = dsCred.app_id || draft.voice_out.doubao_tts_app_id || '';
+                  const effAccessKey = dsCred.api_key || draft.voice_out.doubao_tts_access_key || '';
+                  const isV3 = draft.voice_out.doubao_tts_resource_id === 'seed-tts-3.0';
+                  const activeDoubaoVoices = isV3 ? doubaoTtsVoicesV3 : doubaoTtsVoicesV2;
+                  const speedMultiplier = (1 + (draft.voice_out.doubao_tts_speech_rate ?? 0) / 100).toFixed(1);
+                  const loudnessMultiplier = (1 + (draft.voice_out.doubao_tts_loudness_rate ?? 0) / 100).toFixed(1);
+
+                  const switchDoubaoVersion = (nextResId: string) => {
+                    const targetIsV3 = nextResId === 'seed-tts-3.0';
+                    const prevList = targetIsV3 ? doubaoTtsVoicesV2 : doubaoTtsVoicesV3;
+                    const nextList = targetIsV3 ? doubaoTtsVoicesV3 : doubaoTtsVoicesV2;
+                    const curEn = draft.voice_out.doubao_tts_voice;
+                    const curRu = draft.voice_out.doubao_tts_voice_ru;
+                    const isKnownInPrevEn = !curEn || prevList.some((v) => v.id === curEn);
+                    const isKnownInPrevRu = !curRu || prevList.some((v) => v.id === curRu);
+                    const nextEn = isKnownInPrevEn
+                      ? targetIsV3
+                        ? 'multi_male_jamie_v3_uranus_bigtts'
+                        : 'en_male_tim_uranus_bigtts'
+                      : curEn;
+                    const nextRu = isKnownInPrevRu
+                      ? targetIsV3
+                        ? 'multi_male_m191_v3_uranus_bigtts'
+                        : 'zh_male_m191_uranus_bigtts'
+                      : curRu;
+                    void nextList;
+                    onChange({
+                      ...draft,
+                      voice_out: {
+                        ...draft.voice_out,
+                        doubao_tts_resource_id: nextResId,
+                        doubao_tts_voice: nextEn,
+                        doubao_tts_voice_ru: nextRu,
+                      },
+                    });
+                  };
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200/90">
+                        <span>
+                          走独立的<strong>火山「豆包语音」控制台</strong>（非火山方舟）：请创建新版{' '}
+                          <code className="px-1 rounded bg-slate-900">API Key</code>（TTS 3.0 / 2.0 / ASR 通用）。
+                        </span>
+                        <a
+                          href="https://console.volcengine.com/speech/app"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 font-semibold text-amber-100 hover:bg-amber-500/30 shrink-0"
+                        >
+                          豆包语音控制台
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-400">
+                          鉴权方式{isV3 ? '（TTS 3.0 仅支持新版 API Key）' : ''}：
+                        </span>
+                        <div className="flex rounded-md border border-slate-700 bg-slate-900 p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => updateProviderCred('doubao_speech', { auth_mode: 'api_key' })}
+                            className={`px-2 py-0.5 rounded transition ${
+                              effAuthMode === 'api_key' || isV3
+                                ? 'bg-amber-500/25 text-amber-200 font-semibold'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            新版 API Key（推荐）
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isV3}
+                            onClick={() => updateProviderCred('doubao_speech', { auth_mode: 'legacy_app' })}
+                            className={`px-2 py-0.5 rounded transition disabled:opacity-40 ${
+                              !isV3 && effAuthMode === 'legacy_app'
+                                ? 'bg-slate-700 text-slate-100 font-semibold'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            旧版 App ID + Token
+                          </button>
+                        </div>
+                      </div>
+
+                      <div
+                        className={`grid grid-cols-1 gap-2.5 ${
+                          !isV3 && effAuthMode === 'legacy_app' ? 'sm:grid-cols-2' : ''
+                        }`}
+                      >
+                        {!isV3 && effAuthMode === 'legacy_app' && (
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">
+                              旧版 App ID（豆包语音应用 ID）
+                            </label>
+                            <input
+                              type="text"
+                              value={effAppId}
+                              onChange={(e) =>
+                                updateProviderCred('doubao_speech', { app_id: e.target.value })
+                              }
+                              placeholder="如 1234567890"
+                              className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono text-[11px] focus:border-amber-400 focus:outline-none"
+                            />
+                          </div>
+                        )}
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="text-[11px] text-slate-400">
+                              {!isV3 && effAuthMode === 'legacy_app'
+                                ? '旧版 Access Token'
+                                : '豆包语音 API Key (X-Api-Key)'}
+                            </label>
+                            <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-300">
+                              <Lock className="h-2.5 w-2.5" />
+                              DPAPI 加密
+                            </span>
+                          </div>
+                          <div className="relative">
+                            <input
+                              type={revealedKeys['doubao_speech'] ? 'text' : 'password'}
+                              value={effAccessKey}
+                              onChange={(e) =>
+                                updateProviderCred('doubao_speech', { api_key: e.target.value })
+                              }
+                              placeholder={
+                                !isV3 && effAuthMode === 'legacy_app'
+                                  ? '填入旧版 Access Token'
+                                  : '填入豆包语音控制台生成的 API Key'
+                              }
+                              className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 pr-8 text-slate-100 font-mono text-[11px] focus:border-amber-400 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setRevealedKeys((prev) => ({
+                                  ...prev,
+                                  doubao_speech: !prev.doubao_speech,
+                                }))
+                              }
+                              className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
+                              title={revealedKeys['doubao_speech'] ? '隐藏密钥' : '显示密钥'}
+                            >
+                              {revealedKeys['doubao_speech'] ? (
+                                <EyeOff className="h-3.5 w-3.5" />
+                              ) : (
+                                <Eye className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* 模型版本：仅保留 TTS 3.0 与 TTS 2.0 */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            模型版本（仅 TTS 3.0 / 2.0）
+                          </label>
+                          <div className="grid grid-cols-2 rounded-md border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
+                            {(doubaoTtsResources.length > 0
+                              ? doubaoTtsResources
+                              : [
+                                  { id: 'seed-tts-3.0', name: 'TTS 3.0' },
+                                  { id: 'seed-tts-2.0', name: 'TTS 2.0' },
+                                ]
+                            ).map((r) => (
+                              <button
+                                key={r.id}
+                                type="button"
+                                onClick={() => switchDoubaoVersion(r.id)}
+                                className={`py-1 px-2 rounded transition ${
+                                  draft.voice_out.doubao_tts_resource_id === r.id
+                                    ? 'bg-amber-500/25 text-amber-200 font-semibold'
+                                    : 'text-slate-400 hover:text-slate-200'
+                                }`}
+                              >
+                                {r.id === 'seed-tts-3.0' ? 'TTS 3.0 (推荐)' : 'TTS 2.0'}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">语言</label>
                           <select
-                            value={ov.stt_mode || ''}
+                            value={draft.voice_out.doubao_tts_language || 'auto'}
                             onChange={(e) =>
                               onChange({
                                 ...draft,
-                                api: {
-                                  ...draft.api,
-                                  stt_override: {
-                                    ...ov,
-                                    stt_mode: e.target.value as
-                                      | ''
-                                      | 'deepseek_asr'
-                                      | 'chat_audio'
-                                      | 'transcriptions',
-                                  },
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  doubao_tts_language: e.target.value as 'auto' | 'en' | 'ru' | 'zh-cn',
                                 },
                               })
                             }
-                            className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-200"
+                            className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 text-xs"
                           >
-                            <option value="">自动（非 DeepSeek 域名默认标准 /audio/transcriptions）</option>
-                            <option value="transcriptions">标准 /audio/transcriptions（硅基流动 / OpenAI）</option>
-                            <option value="chat_audio">多模态直听一步翻译（阿里云百炼 qwen-omni-turbo）</option>
-                            <option value="deepseek_asr">DeepSeek 官方语音识别 (/tools/asr)</option>
+                            <option value="auto">自动</option>
+                            <option value="en">英语 (en)</option>
+                            <option value="ru">俄语 (ru)</option>
+                            <option value="zh-cn">中文/混合 (zh-cn)</option>
                           </select>
                         </div>
-                      )}
+                      </div>
+
+                      {/* 音色选取（EN & RU，按 TTS 3.0 / 2.0 版本自动切换音色库，支持自定义复刻音色 ID） */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {(
+                          [
+                            {
+                              field: 'doubao_tts_voice',
+                              label: `音色 · 英语输出 (${isV3 ? 'TTS 3.0' : 'TTS 2.0'})`,
+                              val: draft.voice_out.doubao_tts_voice,
+                            },
+                            {
+                              field: 'doubao_tts_voice_ru',
+                              label: `音色 · 俄语输出 (${isV3 ? 'TTS 3.0' : 'TTS 2.0'})`,
+                              val: draft.voice_out.doubao_tts_voice_ru,
+                            },
+                          ] as const
+                        ).map((item) => (
+                          <div key={item.field} className="space-y-1.5">
+                            <label className="block text-[11px] text-slate-400">{item.label}</label>
+                            {activeDoubaoVoices.length > 0 && (
+                              <select
+                                value={
+                                  activeDoubaoVoices.some((v) => v.id === item.val)
+                                    ? item.val
+                                    : '__custom'
+                                }
+                                onChange={(e) => {
+                                  if (e.target.value === '__custom') return;
+                                  onChange({
+                                    ...draft,
+                                    voice_out: {
+                                      ...draft.voice_out,
+                                      [item.field]: e.target.value,
+                                    },
+                                  });
+                                }}
+                                className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 text-[11px]"
+                              >
+                                {activeDoubaoVoices.map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.name}
+                                  </option>
+                                ))}
+                                <option value="__custom">自定义音色 / 复刻音色 ID...</option>
+                              </select>
+                            )}
+                            <input
+                              type="text"
+                              value={item.val}
+                              onChange={(e) =>
+                                onChange({
+                                  ...draft,
+                                  voice_out: {
+                                    ...draft.voice_out,
+                                    [item.field]: e.target.value,
+                                  },
+                                })
+                              }
+                              placeholder={
+                                isV3
+                                  ? '输入 3.0 官方音色或复刻音色 ID'
+                                  : '输入 2.0 官方音色或 S_ 复刻音色 ID'
+                              }
+                              className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono text-[11px] focus:border-amber-400 focus:outline-none"
+                            />
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* 相似度：自然 / 高保真 */}
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">相似度</label>
+                        <div className="grid grid-cols-2 rounded-md border border-slate-700 bg-slate-900 p-0.5 text-xs">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  doubao_tts_similarity: 'natural',
+                                },
+                              })
+                            }
+                            className={`py-1 rounded transition ${
+                              draft.voice_out.doubao_tts_similarity === 'natural'
+                                ? 'bg-slate-700 text-slate-100 font-semibold'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            自然 (24kHz)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  doubao_tts_similarity: 'high_fidelity',
+                                },
+                              })
+                            }
+                            className={`py-1 rounded transition ${
+                              (draft.voice_out.doubao_tts_similarity || 'high_fidelity') ===
+                              'high_fidelity'
+                                ? 'bg-violet-500/25 text-violet-200 font-semibold'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            高保真 (48kHz)
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* 语速 / 音量 / 声调 */}
+                      <div className="space-y-2.5">
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
+                            <span>语速</span>
+                            <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-amber-300">
+                              {speedMultiplier}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-50}
+                            max={100}
+                            step={5}
+                            value={draft.voice_out.doubao_tts_speech_rate ?? 0}
+                            onChange={(e) =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  doubao_tts_speech_rate: Number(e.target.value),
+                                },
+                              })
+                            }
+                            className="w-full accent-violet-400"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
+                            <span>音量</span>
+                            <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-cyan-300">
+                              {loudnessMultiplier}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-50}
+                            max={100}
+                            step={5}
+                            value={draft.voice_out.doubao_tts_loudness_rate ?? 0}
+                            onChange={(e) =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  doubao_tts_loudness_rate: Number(e.target.value),
+                                },
+                              })
+                            }
+                            className="w-full accent-violet-400"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
+                            <span>声调</span>
+                            <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-violet-300">
+                              {(draft.voice_out.doubao_tts_pitch ?? 0) > 0
+                                ? `+${draft.voice_out.doubao_tts_pitch}`
+                                : draft.voice_out.doubao_tts_pitch ?? 0}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-12}
+                            max={12}
+                            step={1}
+                            value={draft.voice_out.doubao_tts_pitch ?? 0}
+                            onChange={(e) =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  doubao_tts_pitch: Number(e.target.value),
+                                },
+                              })
+                            }
+                            className="w-full accent-violet-400"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChange({
+                              ...draft,
+                              voice_out: {
+                                ...draft.voice_out,
+                                doubao_tts_language: 'auto',
+                                doubao_tts_similarity: 'high_fidelity',
+                                doubao_tts_speech_rate: 0,
+                                doubao_tts_loudness_rate: 0,
+                                doubao_tts_pitch: 0,
+                              },
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-300 hover:border-slate-500 hover:text-slate-100 transition"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          重置参数
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={onTestTts}
+                          disabled={testingTts}
+                          className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-3.5 py-1.5 font-semibold text-amber-200 hover:bg-amber-500/25 shrink-0"
+                        >
+                          {testingTts ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" />
+                          )}
+                          试听效果
+                        </button>
+                      </div>
                     </div>
-                  )}
-                </div>
-              );
-            })}
+                  );
+                })()
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        英语音色 (EN · 16种)
+                      </label>
+                      <select
+                        value={draft.voice_out.tts_voice}
+                        onChange={(e) =>
+                          onChange({
+                            ...draft,
+                            voice_out: { ...draft.voice_out, tts_voice: e.target.value },
+                          })
+                        }
+                        className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200"
+                      >
+                        {ttsVoices.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">俄语音色 (RU)</label>
+                      <div className="flex gap-1.5">
+                        <select
+                          value={draft.voice_out.tts_voice_ru}
+                          onChange={(e) =>
+                            onChange({
+                              ...draft,
+                              voice_out: { ...draft.voice_out, tts_voice_ru: e.target.value },
+                            })
+                          }
+                          className="flex-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200"
+                        >
+                          {ttsVoicesRu.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.name}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={onTestTts}
+                          disabled={testingTts}
+                          className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-500/15 px-3 py-1.5 font-semibold text-violet-200 hover:bg-violet-500/25 shrink-0"
+                        >
+                          {testingTts ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" />
+                          )}
+                          试听
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex items-center justify-between text-slate-300 mb-1">
+                        <span className="font-medium">播报语速</span>
+                        <span className="font-mono text-cyan-300">{draft.voice_out.tts_rate}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-20}
+                        max={40}
+                        step={5}
+                        value={parseInt(draft.voice_out.tts_rate, 10) || 0}
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          onChange({
+                            ...draft,
+                            voice_out: {
+                              ...draft.voice_out,
+                              tts_rate: `${n >= 0 ? '+' : ''}${n}%`,
+                            },
+                          });
+                        }}
+                        className="w-full accent-cyan-400"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between text-slate-300 mb-1">
+                        <span className="font-medium">音高微调 (Pitch)</span>
+                        <span className="font-mono text-violet-300">
+                          {draft.voice_out.tts_pitch || '+0Hz'}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-15}
+                        max={15}
+                        step={1}
+                        value={parseInt(draft.voice_out.tts_pitch || '0', 10) || 0}
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          onChange({
+                            ...draft,
+                            voice_out: {
+                              ...draft.voice_out,
+                              tts_pitch: `${n >= 0 ? '+' : ''}${n}Hz`,
+                            },
+                          });
+                        }}
+                        className="w-full accent-violet-400"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+              <p className="text-[11px] text-slate-500">
+                说明：国内直连 Edge-TTS 偶发断连会触发兜底变声；使用{' '}
+                <strong>DeepSeek 官方 TTS</strong>（折后 ¥1.50/万字符）或{' '}
+                <strong>火山豆包语音 TTS</strong>（2.0 超拟真/声音复刻，支持自定义 `S_` 音色）均可确保国内直连稳定且双麦人声完全一致。
+              </p>
+            </div>
           </div>
         )}
       </div>
-    </>
+
+      {/* Missing API Key Interceptor Dialog */}
+      {missingKeyPrompt && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+          onClick={() => setMissingKeyPrompt(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-amber-500/45 bg-slate-900 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-800 bg-amber-500/10">
+              <div className="flex items-center gap-2 text-amber-200 font-bold text-sm">
+                <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+                <span>尚未配齐所需 API Key，无法启用该方案</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMissingKeyPrompt(null)}
+                className="p-1 rounded text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 text-xs text-slate-300">
+              <p className="leading-relaxed">
+                方案 <strong className="text-slate-100">「{missingKeyPrompt.title}」</strong> 还差{' '}
+                <strong className="text-amber-300">
+                  {missingKeyPrompt.missingProviders.length} 家
+                </strong>{' '}
+                厂商未填写 API Key，配置完成后即可一键切换：
+              </p>
+
+              <div className="space-y-1.5">
+                {missingKeyPrompt.missingProviders.map((pid) => {
+                  const meta = presets[pid];
+                  return (
+                    <div
+                      key={pid}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Lock className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                        <span className="font-semibold text-amber-100 truncate">
+                          {meta?.name || pid}
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-amber-200/80 shrink-0">未填写 Key</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <p className="text-[11px] text-slate-400">
+                点击下方按钮跳转后将高亮标注待填写厂商，填完 Key 即可切回本页一键启用。
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-slate-800 bg-slate-950/60">
+              <button
+                type="button"
+                onClick={() => setMissingKeyPrompt(null)}
+                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 transition"
+              >
+                知道了
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setHighlightedProviders(missingKeyPrompt.missingProviders);
+                  setMissingKeyPrompt(null);
+                  onSubTabChange('keys');
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400 transition"
+              >
+                <span>去 API Key 管理填写</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
