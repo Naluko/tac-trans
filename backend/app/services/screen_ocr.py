@@ -6,7 +6,9 @@ import difflib
 import io
 import json
 import re
+import sys
 import threading
+import time
 import uuid
 from collections import deque
 from datetime import datetime
@@ -25,9 +27,48 @@ if TYPE_CHECKING:
     from app.logger import AppLogger
 
 _NORM_RE = re.compile(r"[^a-z0-9\u0400-\u04ff\u4e00-\u9fff]+")
+_BRACKET_TAG_RE = re.compile(r"^\s*[\[\【][^\]\】]{0,16}[\]\】]\s*")
+_CHANNEL_WORD_RE = re.compile(r"^\s*(?:队伍|全部|小队|本地|team|all|squad|local)\s*[:：\]]\s*", re.IGNORECASE)
 _PLAIN_SPEAKER_RE = re.compile(r"^[A-Za-z0-9_\u0400-\u04ff]{1,24}:\s+")
+_SPEAKER_BODY_RE = re.compile(
+    r"^\s*(?!\d{1,2}\s*[:：]\s*\d{2}\b)"
+    r"([A-Za-z0-9_\u0400-\u04ff\u4e00-\u9fff]"
+    r"[A-Za-z0-9_.\-\u0400-\u04ff\u4e00-\u9fff ]{0,26})\s*[:：;]\s+(.+)$"
+)
 _HOMOGLYPH_MAP = str.maketrans("аеорсхук", "aeopcxyk")
 _THREAD_LOCAL = threading.local()
+
+DEDUP_TTL_SEC = 60.0
+_SELECTOR_ERROR_MAX_CHARS = 240
+
+
+def _build_selector_command() -> list[str]:
+    """冻结版通过桌面入口分发，源码版仍以模块启动。"""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--screen-selector"]
+    return [sys.executable, "-m", "app.services.screen_selector"]
+
+
+def _parse_selector_output(
+    returncode: int | None, stdout_bytes: bytes, stderr_bytes: bytes,
+) -> dict[str, int] | None:
+    # 仅正常输出 null 表示取消；进程失败和协议损坏必须反馈给调用方。
+    stderr_lines = stderr_bytes.decode("utf-8", errors="replace").strip().splitlines()
+    err_detail = stderr_lines[-1][:_SELECTOR_ERROR_MAX_CHARS] if stderr_lines else "无错误详情"
+    if returncode not in (0, None):
+        raise RuntimeError(f"屏幕框选器启动失败（退出码 {returncode}）: {err_detail}")
+    stdout_lines = stdout_bytes.decode("utf-8", errors="replace").strip().splitlines()
+    if not stdout_lines:
+        raise RuntimeError(f"屏幕框选器未返回结果: {err_detail}")
+    try:
+        parsed = json.loads(stdout_lines[-1])
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"屏幕框选器返回格式异常（非 JSON）: {err_detail}") from exc
+    if isinstance(parsed, dict):
+        width, height = parsed.get("width", 0), parsed.get("height", 0)
+        if isinstance(width, int) and isinstance(height, int) and width >= 16 and height >= 12:
+            return parsed
+    return None
 
 
 def _get_thread_mss() -> Any:
@@ -52,18 +93,47 @@ def normalize_ocr_text(text: str) -> str:
     """Normalize OCR text for resilient fuzzy deduplication across slight punctuation/case jitter."""
     if not text:
         return ""
-    # Strip optional leading speaker prefix like "[Player]: "
-    cleaned = re.sub(r"^\[[^\]]{1,30}\]\s*:?\s*", "", text.strip())
+    cleaned = _BRACKET_TAG_RE.sub("", text.strip())
     return _NORM_RE.sub("", cleaned.lower())
 
 
 def dedup_norm_text(text: str) -> str:
-    """Normalize text for internal deduplication, stripping plain speaker prefixes & folding EN/RU homoglyphs."""
+    """Normalize text for deduplication, stripping channel/speaker prefixes & folding EN/RU homoglyphs."""
     if not text:
         return ""
-    cleaned = re.sub(r"^\[[^\]]{1,30}\]\s*:?\s*", "", text.strip())
+    cleaned = _BRACKET_TAG_RE.sub("", text.strip())
     cleaned = _PLAIN_SPEAKER_RE.sub("", cleaned)
     return _NORM_RE.sub("", cleaned.lower()).translate(_HOMOGLYPH_MAP)
+
+
+def extract_speaker_and_body(text: str) -> tuple[str, str]:
+    """Extract normalized (speaker, body) after stripping leading channel tags like [队伍]/[全部]."""
+    if not text:
+        return "", ""
+    cleaned = _BRACKET_TAG_RE.sub("", text.strip())
+    cleaned = _CHANNEL_WORD_RE.sub("", cleaned).strip()
+    m = _SPEAKER_BODY_RE.match(cleaned)
+    if m:
+        sp = _NORM_RE.sub("", m.group(1).lower()).translate(_HOMOGLYPH_MAP)
+        body = _NORM_RE.sub("", m.group(2).lower()).translate(_HOMOGLYPH_MAP)
+        return sp, body
+    return "", _NORM_RE.sub("", cleaned.lower()).translate(_HOMOGLYPH_MAP)
+
+
+def _ngram_containment(a: str, b: str, n: int = 3) -> float:
+    """Compute max character n-gram containment overlap between two normalized strings."""
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    min_len = min(len(a), len(b))
+    eff_n = 1 if min_len < 2 else min(n, min_len)
+    grams_a = {a[i : i + eff_n] for i in range(len(a) - eff_n + 1)}
+    grams_b = {b[i : i + eff_n] for i in range(len(b) - eff_n + 1)}
+    denom = min(len(grams_a), len(grams_b))
+    if denom <= 0:
+        return 0.0
+    return len(grams_a & grams_b) / float(denom)
 
 
 def is_similar_text(a: str, b: str, threshold: float = 0.78) -> bool:
@@ -79,18 +149,55 @@ def is_similar_text(a: str, b: str, threshold: float = 0.78) -> bool:
     return difflib.SequenceMatcher(None, a, b).ratio() >= threshold
 
 
+def is_same_chat_message(
+    sp_a: str,
+    body_a: str,
+    sp_b: str,
+    body_b: str,
+    *,
+    in_screen: bool = False,
+) -> bool:
+    """Speaker-aware chat message matching tuned separately for live screen lines vs TTL history."""
+    if not body_a or not body_b:
+        return False
+
+    # Different speakers saying the same short callout (e.g. Alice: need ammo vs Bob: need ammo) must NOT collide
+    if sp_a and sp_b and sp_a != sp_b:
+        if difflib.SequenceMatcher(None, sp_a, sp_b).ratio() < 0.75:
+            return False
+
+    # Partial scrolled-off tail fragment (e.g. only "at church" left visible at top edge)
+    if not sp_a and 5 <= len(body_a) < len(body_b):
+        tail_window = body_b[-max(len(body_a) + 6, int(len(body_b) * 0.6)) :]
+        if body_b.endswith(body_a) or body_a in tail_window:
+            return True
+
+    min_len = min(len(body_a), len(body_b))
+    if min_len <= 10:
+        return is_similar_text(body_a, body_b, threshold=0.85 if in_screen else 0.92)
+
+    if in_screen:
+        if is_similar_text(body_a, body_b, threshold=0.70):
+            return True
+        return _ngram_containment(body_a, body_b) >= 0.65
+
+    if is_similar_text(body_a, body_b, threshold=0.78):
+        return True
+    if min_len >= 12 and _ngram_containment(body_a, body_b) >= 0.78:
+        return True
+    return False
+
+
 def compute_image_change_score(prev_gray: np.ndarray, curr_gray: np.ndarray) -> float:
     """Estimate text-region change percentage (0..100), resistant to moving 3D game backgrounds."""
     if prev_gray.shape != curr_gray.shape:
         return 100.0
-    # Focus on bright / high-contrast HUD text pixels to reduce false triggers from 3D camera motion
     p_hi = prev_gray > 170
     c_hi = curr_gray > 170
     hi_union = np.count_nonzero(p_hi | c_hi)
     if hi_union >= 25:
         hi_xor = np.count_nonzero(p_hi ^ c_hi)
         hi_score = float(hi_xor) * 100.0 / float(curr_gray.size)
-        # Also blend a small portion of strong luminance jumps (> 35) for dark-text-on-light UI
         strong_diff = np.count_nonzero(
             np.abs(curr_gray.astype(np.int16) - prev_gray.astype(np.int16)) > 35
         )
@@ -119,9 +226,16 @@ class ScreenOcrService:
         self._monitoring: bool = False
         self._selecting: bool = False
         self._prev_gray: np.ndarray | None = None
-        # Rolling memory of (norm_en, norm_zh, raw_en) to eliminate repeated chat-line translations
-        self._recent_entries: deque[tuple[str, str, str]] = deque(maxlen=120)
+        # (norm_speaker, norm_body, norm_zh, raw_orig, monotonic_ts)
+        self._recent_entries: deque[tuple[str, str, str, str, float]] = deque(maxlen=120)
+        self._raw_screen: list[tuple[str, str, str]] = []
+        self._confirmed_screen: list[tuple[str, str]] = []
+        self._retry: deque[tuple[str, str, float, int]] = deque(maxlen=60)
+        self._in_flight_lines: list[tuple[str, str]] = []
+        self._empty_ocr_streak: int = 0
         self._scan_lock = asyncio.Lock()
+        self._llm_sem = asyncio.Semaphore(2)
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def is_monitoring(self) -> bool:
@@ -129,29 +243,51 @@ class ScreenOcrService:
 
     def clear_dedup_cache(self) -> None:
         self._recent_entries.clear()
+        self._raw_screen.clear()
+        self._confirmed_screen.clear()
+        self._retry.clear()
+        self._in_flight_lines.clear()
+        self._empty_ocr_streak = 0
 
-    def _is_duplicate(self, entry: dict[str, str]) -> bool:
-        norm_orig = dedup_norm_text(entry.get("orig") or entry.get("en") or "")
+    def _is_duplicate(self, entry: dict[str, str], now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else now
+        raw_orig = (entry.get("orig") or entry.get("en") or "").strip()
+        sp_e = _NORM_RE.sub("", (entry.get("speaker") or "").lower()).translate(_HOMOGLYPH_MAP)
+        parsed_sp, body_e = extract_speaker_and_body(raw_orig)
+        eff_sp = sp_e or parsed_sp
         norm_zh = dedup_norm_text(entry.get("zh", ""))
-        for prev_en, prev_zh, _ in self._recent_entries:
-            if norm_orig and prev_en and is_similar_text(norm_orig, prev_en, threshold=0.78):
+
+        for prev_sp, prev_body in self._confirmed_screen:
+            if body_e and prev_body and is_same_chat_message(eff_sp, body_e, prev_sp, prev_body, in_screen=True):
                 return True
-            if not norm_orig and norm_zh and prev_zh and is_similar_text(norm_zh, prev_zh, threshold=0.80):
+
+        for prev_sp, prev_body, prev_zh, _, ts in self._recent_entries:
+            if cur - ts > DEDUP_TTL_SEC:
+                continue
+            if body_e and prev_body and is_same_chat_message(eff_sp, body_e, prev_sp, prev_body, in_screen=False):
+                return True
+            if not body_e and norm_zh and prev_zh and is_similar_text(norm_zh, prev_zh, threshold=0.80):
                 return True
         return False
 
-    def _remember_entries(self, entries: list[dict[str, str]]) -> None:
+    def _remember_entries(self, entries: list[dict[str, str]], now: float | None = None) -> None:
+        cur = time.monotonic() if now is None else now
         for e in entries:
             raw_orig = (e.get("orig") or e.get("en") or "").strip()
-            norm_orig = dedup_norm_text(raw_orig)
+            sp_explicit = _NORM_RE.sub("", (e.get("speaker") or "").lower()).translate(_HOMOGLYPH_MAP)
+            parsed_sp, body = extract_speaker_and_body(raw_orig)
+            eff_sp = sp_explicit or parsed_sp
             norm_zh = dedup_norm_text(e.get("zh", ""))
-            if norm_orig or norm_zh:
-                self._recent_entries.append((norm_orig, norm_zh, raw_orig))
+            if body or norm_zh:
+                self._recent_entries.append((eff_sp, body, norm_zh, raw_orig, cur))
 
-    def _recent_raw_english(self) -> list[str]:
+    def _recent_raw_english(self, now: float | None = None) -> list[str]:
+        cur = time.monotonic() if now is None else now
         out: list[str] = []
         seen: set[str] = set()
-        for _, _, raw_en in reversed(self._recent_entries):
+        for _, _, _, raw_en, ts in reversed(self._recent_entries):
+            if cur - ts > DEDUP_TTL_SEC:
+                continue
             if raw_en and raw_en not in seen:
                 seen.add(raw_en)
                 out.append(raw_en)
@@ -176,21 +312,109 @@ class ScreenOcrService:
                 )
             return out
 
-    def _is_text_seen(self, text: str) -> bool:
-        norm = dedup_norm_text(text)
-        if not norm:
+    def _is_text_seen(self, text: str, now: float | None = None) -> bool:
+        sp, body = extract_speaker_and_body(text)
+        if not body:
             return True
-        for prev_en, _, _ in self._recent_entries:
-            if prev_en and is_similar_text(norm, prev_en, threshold=0.78):
+        cur = time.monotonic() if now is None else now
+
+        # 1. Anything still visible on the screen never gets re-translated regardless of TTL
+        for prev_sp, prev_body in self._confirmed_screen:
+            if is_same_chat_message(sp, body, prev_sp, prev_body, in_screen=True):
+                return True
+
+        # 2. Anything currently queued/in-flight to cloud LLM
+        for inf_sp, inf_body in self._in_flight_lines:
+            if is_same_chat_message(sp, body, inf_sp, inf_body, in_screen=True):
+                return True
+
+        # 云端异常只在退避窗口内跳过，过期后允许静态画面重试。
+        if any(cur < due and is_same_chat_message(sp, body, s, b, in_screen=True)
+               for s, b, due, _ in self._retry):
+            return True
+
+        # 3. Recently translated history within TTL
+        for prev_sp, prev_body, _, _, ts in self._recent_entries:
+            if cur - ts > DEDUP_TTL_SEC:
+                continue
+            if prev_body and is_same_chat_message(sp, body, prev_sp, prev_body, in_screen=False):
                 return True
         return False
 
-    def _remember_raw_lines(self, lines: list[str]) -> None:
+    def _has_suspected_jitter(self, text: str) -> bool:
+        """Return True if a candidate new line partially resembles an on-screen line (3D background shimmer)."""
+        sp, body = extract_speaker_and_body(text)
+        if len(body) < 8:
+            return False
+        for prev_sp, prev_body, _ in self._raw_screen:
+            if not prev_body:
+                continue
+            if sp and prev_sp and difflib.SequenceMatcher(None, sp, prev_sp).ratio() < 0.75:
+                continue
+            if _ngram_containment(body, prev_body) >= 0.38:
+                return True
+        return False
+
+    def _remember_raw_lines(self, lines: list[str], now: float | None = None) -> None:
+        cur = time.monotonic() if now is None else now
         for line in lines:
             raw = line.strip()
-            norm = dedup_norm_text(raw)
-            if norm:
-                self._recent_entries.append((norm, "", raw))
+            sp, body = extract_speaker_and_body(raw)
+            if body:
+                self._recent_entries.append((sp, body, "", raw, cur))
+
+    def _update_screen_snapshot(self, lines: list[str]) -> None:
+        if not lines:
+            self._empty_ocr_streak += 1
+            if self._empty_ocr_streak >= 2:
+                self._raw_screen.clear()
+                self._confirmed_screen.clear()
+                self._retry.clear()
+            return
+        self._empty_ocr_streak = 0
+        snap: list[tuple[str, str, str]] = []
+        for ln in lines:
+            raw = ln.strip()
+            sp, body = extract_speaker_and_body(raw)
+            if body:
+                snap.append((sp, body, raw))
+        self._raw_screen = snap
+        self._confirmed_screen = [pair for pair in self._confirmed_screen if self._visible(*pair)]
+        self._retry = deque((r for r in self._retry if self._visible(*r[:2])), maxlen=60)
+
+    def _visible(self, sp: str, body: str) -> bool:
+        return any(is_same_chat_message(sp, body, s, b, in_screen=True) for s, b, _ in self._raw_screen)
+
+    def _translation_outcome(self, lines: list[str], *, success: bool) -> None:
+        for line in lines:
+            sp, body = extract_speaker_and_body(line)
+            matches = [r for r in self._retry if is_same_chat_message(sp, body, *r[:2], in_screen=True)]
+            for record in matches:
+                self._retry.remove(record)
+            # 请求返回时文字可能已经滚出屏幕，不要重新引入旧画面的状态。
+            if not self._visible(sp, body):
+                continue
+            if success:
+                if (sp, body) not in self._confirmed_screen:
+                    self._confirmed_screen.append((sp, body))
+            else:
+                count = max((r[3] for r in matches), default=0)
+                delay = min(30, 3 * 2 ** min(count, 4))
+                self._retry.append((sp, body, time.monotonic() + delay, count + 1))
+
+    def _filter_fresh_local_lines(self, raw_lines: list[str]) -> list[str]:
+        now = time.monotonic()
+        fresh_lines: list[str] = []
+        batch_pairs: list[tuple[str, str]] = []
+        for ln in raw_lines:
+            if self._is_text_seen(ln, now=now):
+                continue
+            sp, body = extract_speaker_and_body(ln)
+            if any(is_same_chat_message(sp, body, bs, bb, in_screen=True) for bs, bb in batch_pairs):
+                continue
+            batch_pairs.append((sp, body))
+            fresh_lines.append(ln)
+        return fresh_lines
 
     def _grab_pil_region(self, region: dict[str, int]) -> Image.Image:
         bbox = {
@@ -204,7 +428,6 @@ class ScreenOcrService:
             raw = sct.grab(bbox)
             img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
         except Exception:
-            # Close and reset thread-local mss handle before falling back to Pillow ImageGrab
             _close_thread_mss()
             img = ImageGrab.grab(
                 bbox=(
@@ -216,7 +439,6 @@ class ScreenOcrService:
                 all_screens=True,
             ).convert("RGB")
 
-        # Keep chat text razor sharp while avoiding unnecessary vision token bloat
         if img.width > 1280:
             ratio = 1280 / img.width
             img = img.resize((1280, max(1, int(img.height * ratio))), Image.Resampling.LANCZOS)
@@ -257,26 +479,13 @@ class ScreenOcrService:
         self._selecting = True
         proc: asyncio.subprocess.Process | None = None
         try:
-            import sys
-
             proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "app.services.screen_selector",
+                *_build_selector_command(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-            stdout = stdout_bytes.decode("utf-8", errors="ignore").strip().splitlines()
-            if not stdout:
-                return None
-            try:
-                parsed = json.loads(stdout[-1])
-            except json.JSONDecodeError:
-                return None
-            if isinstance(parsed, dict) and parsed.get("width", 0) >= 16:
-                return parsed
-            return None
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=120)
+            return _parse_selector_output(proc.returncode, stdout_bytes, stderr_bytes)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             if proc is not None and proc.returncode is None:
                 try:
@@ -305,6 +514,7 @@ class ScreenOcrService:
         )
         await asyncio.to_thread(self.cfg_mgr.add_ocr_region, region)
         self._prev_gray = None
+        self.clear_dedup_cache()
         await asyncio.sleep(0.14)
         rgb_arr, _ = await asyncio.to_thread(self.grab_region_arrays, region.model_dump())
         preview = await asyncio.to_thread(self.encode_preview, rgb_arr)
@@ -320,11 +530,10 @@ class ScreenOcrService:
         }
 
     async def snip_and_translate(self) -> dict[str, Any]:
-        """Interactive snip -> immediate VLM OCR + translation."""
+        """Interactive snip -> immediate VLM/Local OCR + translation."""
         rect = await self.launch_selector()
         if not rect:
             return {"cancelled": True}
-        # Brief delay so Windows DWM fully clears the translucent selector overlay before grabbing
         await asyncio.sleep(0.14)
         return await self.translate_region(
             rect, mode="snip", label="即时框选", deduplicate=False, wait_if_busy=True
@@ -354,6 +563,111 @@ class ScreenOcrService:
             await self.hub.broadcast("toast", {"level": "info", "message": "单次翻译：当前选区未检测到外语文字（英/俄）"})
         return res
 
+    async def _local_ocr_and_filter(
+        self,
+        rect: dict[str, int],
+        *,
+        mode: str,
+        deduplicate: bool,
+        pre_captured: tuple[np.ndarray, np.ndarray] | None = None,
+        allow_jitter_recheck: bool = False,
+    ) -> tuple[list[str], np.ndarray, int]:
+        if pre_captured is not None:
+            rgb_arr, gray = pre_captured
+        else:
+            rgb_arr, gray = await asyncio.to_thread(self.grab_region_arrays, rect)
+        self._prev_gray = gray
+
+        merge_wraps = mode == "chat"
+        raw_lines, ocr_ms = await asyncio.to_thread(
+            self.local_ocr.extract_lines, rgb_arr, 0.35, merge_wraps
+        )
+        if not raw_lines:
+            if deduplicate:
+                self._update_screen_snapshot([])
+            return [], rgb_arr, ocr_ms
+
+        if not deduplicate:
+            return raw_lines, rgb_arr, ocr_ms
+
+        fresh_lines = self._filter_fresh_local_lines(raw_lines)
+
+        # Two-frame confirmation when a candidate looks like partial 3D-background shimmer of an on-screen line
+        if (
+            allow_jitter_recheck
+            and fresh_lines
+            and any(self._has_suspected_jitter(ln) for ln in fresh_lines)
+        ):
+            await asyncio.sleep(0.22)
+            rgb2, gray2 = await asyncio.to_thread(self.grab_region_arrays, rect)
+            lines2, ocr_ms2 = await asyncio.to_thread(
+                self.local_ocr.extract_lines, rgb2, 0.35, merge_wraps
+            )
+            self._prev_gray = gray2
+            ocr_ms += ocr_ms2
+            if lines2:
+                raw_lines = lines2
+                rgb_arr = rgb2
+                fresh_lines = self._filter_fresh_local_lines(raw_lines)
+
+        self._update_screen_snapshot(raw_lines)
+        return fresh_lines, rgb_arr, ocr_ms
+
+    async def _translate_and_broadcast_lines(
+        self,
+        target_lines: list[str],
+        rgb_arr: np.ndarray,
+        *,
+        mode: str,
+        label: str,
+        ocr_ms: int,
+        remember_for_dedup: bool,
+        inflight_pairs: list[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            try:
+                async with self._llm_sem:
+                    res = await self.llm.translate_chat_lines(target_lines)
+            except Exception:
+                if remember_for_dedup:
+                    self._translation_outcome(target_lines, success=False)
+                raise
+            if remember_for_dedup:
+                self._translation_outcome(target_lines, success=True)
+            entries = res["entries"]
+            total_ms = ocr_ms + res["latency_ms"]
+            model_label = res["model"]
+
+            # Only persist into dedup TTL history once cloud translation actually succeeded
+            if entries and remember_for_dedup:
+                self._remember_raw_lines(target_lines)
+                self._remember_entries(entries)
+
+            if not entries:
+                return {"empty": True, "latency_ms": total_ms}
+
+            preview = await asyncio.to_thread(self.encode_preview, rgb_arr)
+            item = {
+                "id": uuid.uuid4().hex[:10],
+                "ts": datetime.now().strftime("%H:%M:%S"),
+                "mode": mode,
+                "label": label,
+                "entries": entries,
+                "latency_ms": total_ms,
+                "model": model_label,
+                "preview": preview,
+            }
+            self.hub.record_history("ocr", item)
+            await self.hub.broadcast("ocr_result", item)
+            return item
+        finally:
+            if inflight_pairs:
+                for pair in inflight_pairs:
+                    try:
+                        self._in_flight_lines.remove(pair)
+                    except ValueError:
+                        pass
+
     async def translate_region(
         self,
         rect: dict[str, int],
@@ -364,13 +678,11 @@ class ScreenOcrService:
         wait_if_busy: bool = False,
         pre_captured: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> dict[str, Any]:
-        acquired = False
         if self._scan_lock.locked():
             if not wait_if_busy:
                 return {"skipped": True, "reason": "busy"}
             try:
                 await asyncio.wait_for(self._scan_lock.acquire(), timeout=3.0)
-                acquired = True
             except asyncio.TimeoutError:
                 await self.hub.broadcast(
                     "toast", {"level": "info", "message": "上一次画面识别进行中，请稍候再试"}
@@ -378,73 +690,63 @@ class ScreenOcrService:
                 return {"skipped": True, "reason": "busy"}
         else:
             await self._scan_lock.acquire()
-            acquired = True
 
-        await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": True})
+        # 取得锁后立即保护所有可取消的等待，首次状态广播也不例外。
         try:
+            await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": True})
+            use_local_ocr = self.cfg_mgr.config.screen_ocr.ocr_engine == "local_ocr"
+            if use_local_ocr:
+                target_lines, rgb_arr, ocr_ms = await self._local_ocr_and_filter(
+                    rect,
+                    mode=mode,
+                    deduplicate=deduplicate,
+                    pre_captured=pre_captured,
+                    allow_jitter_recheck=False,
+                )
+                if not target_lines:
+                    return {"empty": True, "latency_ms": ocr_ms, "saved_api_call": True}
+                return await self._translate_and_broadcast_lines(
+                    target_lines,
+                    rgb_arr,
+                    mode=mode,
+                    label=label,
+                    ocr_ms=ocr_ms,
+                    remember_for_dedup=(deduplicate or remember_for_dedup),
+                )
+
             if pre_captured is not None:
                 rgb_arr, gray = pre_captured
             else:
                 rgb_arr, gray = await asyncio.to_thread(self.grab_region_arrays, rect)
+
+            jpeg_bytes = await asyncio.to_thread(self.encode_jpeg, rgb_arr)
+            seen_hint = self._recent_raw_english() if deduplicate else None
+            res = await self.llm.translate_screenshot(jpeg_bytes, mode=mode, seen_texts=seen_hint)
+            entries = res["entries"]
+            total_ms = res["latency_ms"]
+            model_label = res["model"]
+            # 仅成功响应推进画面基线；失败时保留旧帧，让监控退避后重试。
             self._prev_gray = gray
 
-            use_local_ocr = self.cfg_mgr.config.screen_ocr.ocr_engine == "local_ocr"
-            if use_local_ocr:
-                raw_lines, ocr_ms = await asyncio.to_thread(self.local_ocr.extract_lines, rgb_arr)
-                if not raw_lines:
-                    return {"empty": True, "latency_ms": ocr_ms, "saved_api_call": True}
-
-                target_lines = raw_lines
-                if deduplicate:
-                    fresh_lines: list[str] = []
-                    batch_norms: list[str] = []
-                    for ln in raw_lines:
-                        if self._is_text_seen(ln):
-                            continue
-                        norm = dedup_norm_text(ln)
-                        if norm and any(is_similar_text(norm, b, 0.80) for b in batch_norms):
-                            continue
-                        if norm:
-                            batch_norms.append(norm)
-                        fresh_lines.append(ln)
-                    target_lines = fresh_lines
-                    if not target_lines:
-                        # True pre-LLM deduplication: ZERO cloud API call made!
-                        return {"empty": True, "latency_ms": ocr_ms, "saved_api_call": True}
-
-                res = await self.llm.translate_chat_lines(target_lines)
-                entries = res["entries"]
-                total_ms = ocr_ms + res["latency_ms"]
-                model_label = res["model"]
-
-                if deduplicate or remember_for_dedup:
-                    self._remember_raw_lines(target_lines)
-                    if entries:
-                        self._remember_entries(entries)
-            else:
-                jpeg_bytes = await asyncio.to_thread(self.encode_jpeg, rgb_arr)
-                seen_hint = self._recent_raw_english() if deduplicate else None
-                res = await self.llm.translate_screenshot(jpeg_bytes, mode=mode, seen_texts=seen_hint)
-                entries = res["entries"]
-                total_ms = res["latency_ms"]
-                model_label = res["model"]
-
-                if deduplicate:
-                    fresh: list[dict[str, str]] = []
-                    batch_seen_en: list[str] = []
-                    for e in entries:
-                        if self._is_duplicate(e):
-                            continue
-                        norm_en = dedup_norm_text(e.get("orig") or e.get("en") or "")
-                        if norm_en and any(is_similar_text(norm_en, b, 0.80) for b in batch_seen_en):
-                            continue
-                        if norm_en:
-                            batch_seen_en.append(norm_en)
-                        fresh.append(e)
+            if deduplicate:
+                fresh: list[dict[str, str]] = []
+                batch_seen: list[tuple[str, str]] = []
+                for e in entries:
+                    if self._is_duplicate(e):
+                        continue
+                    sp_explicit = _NORM_RE.sub("", (e.get("speaker") or "").lower()).translate(_HOMOGLYPH_MAP)
+                    parsed_sp, body_e = extract_speaker_and_body((e.get("orig") or e.get("en") or "").strip())
+                    eff_sp = sp_explicit or parsed_sp
+                    if body_e and any(is_same_chat_message(eff_sp, body_e, bs, bb, in_screen=True) for bs, bb in batch_seen):
+                        continue
+                    if body_e:
+                        batch_seen.append((eff_sp, body_e))
+                    fresh.append(e)
+                if fresh:
                     self._remember_entries(fresh)
-                    entries = fresh
-                elif remember_for_dedup and entries:
-                    self._remember_entries(entries)
+                entries = fresh
+            elif remember_for_dedup and entries:
+                self._remember_entries(entries)
 
             if not entries:
                 return {"empty": True, "latency_ms": total_ms}
@@ -467,9 +769,44 @@ class ScreenOcrService:
             await self.hub.broadcast("toast", {"level": "error", "message": f"画面翻译失败: {exc}"})
             raise
         finally:
-            if acquired:
-                self._scan_lock.release()
+            self._scan_lock.release()
+            # 结束广播被取消或失败时，后续扫描仍能取得锁。
             await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": False})
+
+    def _spawn_bg_translation(
+        self,
+        target_lines: list[str],
+        rgb_arr: np.ndarray,
+        *,
+        label: str,
+        ocr_ms: int,
+    ) -> None:
+        inflight_pairs = [extract_speaker_and_body(ln) for ln in target_lines]
+        inflight_pairs = [(sp, bd) for sp, bd in inflight_pairs if bd]
+        self._in_flight_lines.extend(inflight_pairs)
+
+        async def _runner() -> None:
+            await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": True})
+            try:
+                await self._translate_and_broadcast_lines(
+                    target_lines,
+                    rgb_arr,
+                    mode="chat",
+                    label=label,
+                    ocr_ms=ocr_ms,
+                    remember_for_dedup=True,
+                    inflight_pairs=inflight_pairs,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self.hub.broadcast("toast", {"level": "error", "message": f"画面翻译失败: {exc}"})
+            finally:
+                await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": False})
+
+        task = asyncio.create_task(_runner())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def start_monitor(self) -> dict[str, Any]:
         region = self.get_active_region()
@@ -480,6 +817,7 @@ class ScreenOcrService:
 
         self._monitoring = True
         self._prev_gray = None
+        self._empty_ocr_streak = 0
         self._monitor_task = asyncio.create_task(self._monitor_loop())
         await self.hub.broadcast("ocr_status", {"monitoring": True, "scanning": False})
         return {"monitoring": True, "region": region.model_dump()}
@@ -493,12 +831,20 @@ class ScreenOcrService:
             except asyncio.CancelledError:
                 pass
             self._monitor_task = None
+        bg = list(self._bg_tasks)
+        for t in bg:
+            t.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
+        self._bg_tasks.clear()
+        self.clear_dedup_cache()
         await self.hub.broadcast("ocr_status", {"monitoring": False, "scanning": False})
         return {"monitoring": False}
 
     async def _monitor_loop(self) -> None:
         first_run = True
         empty_streak = 0
+        idle_polls = 0
         consecutive_errors = 0
         while self._monitoring:
             cfg = self.cfg_mgr.config.screen_ocr
@@ -510,35 +856,70 @@ class ScreenOcrService:
                 break
 
             try:
-                if first_run:
-                    first_run = False
-                    res = await self.translate_region(
-                        region.model_dump(),
-                        mode="chat",
-                        label=region.name,
-                        deduplicate=True,
-                    )
-                    empty_streak = 0 if not res.get("empty") else 1
-                else:
-                    rgb_arr, curr_gray = await asyncio.to_thread(self.grab_region_arrays, region.model_dump())
+                use_local_ocr = cfg.ocr_engine == "local_ocr"
+                if use_local_ocr:
+                    rect = region.model_dump()
+                    rgb_arr, curr_gray = await asyncio.to_thread(self.grab_region_arrays, rect)
                     score = (
                         100.0
-                        if self._prev_gray is None
+                        if first_run or self._prev_gray is None
                         else compute_image_change_score(self._prev_gray, curr_gray)
                     )
-                    if score >= cfg.diff_threshold:
-                        self._prev_gray = curr_gray
+                    # Local OCR is free on CPU: trigger sensitively on >= 0.55% diff or every 3rd poll
+                    effective_diff = min(cfg.diff_threshold, 0.55)
+                    retry_due = any(due <= time.monotonic() for _, _, due, _ in self._retry)
+                    should_scan = first_run or score >= effective_diff or idle_polls >= 2 or retry_due
+                    if should_scan:
+                        first_run = False
+                        idle_polls = 0
+                        target_lines, stable_rgb, ocr_ms = await self._local_ocr_and_filter(
+                            rect,
+                            mode="chat",
+                            deduplicate=True,
+                            pre_captured=(rgb_arr, curr_gray),
+                            allow_jitter_recheck=True,
+                        )
+                        if target_lines:
+                            empty_streak = 0
+                            self._spawn_bg_translation(
+                                target_lines,
+                                stable_rgb,
+                                label=region.name,
+                                ocr_ms=ocr_ms,
+                            )
+                        else:
+                            empty_streak = min(empty_streak + 1, 4)
+                    else:
+                        idle_polls += 1
+                else:
+                    if first_run:
+                        first_run = False
                         res = await self.translate_region(
                             region.model_dump(),
                             mode="chat",
                             label=region.name,
                             deduplicate=True,
-                            pre_captured=(rgb_arr, curr_gray),
                         )
-                        if res.get("empty"):
-                            empty_streak = min(empty_streak + 1, 4)
-                        else:
-                            empty_streak = 0
+                        empty_streak = 0 if not res.get("empty") else 1
+                    else:
+                        rgb_arr, curr_gray = await asyncio.to_thread(self.grab_region_arrays, region.model_dump())
+                        score = (
+                            100.0
+                            if self._prev_gray is None
+                            else compute_image_change_score(self._prev_gray, curr_gray)
+                        )
+                        if score >= cfg.diff_threshold:
+                            res = await self.translate_region(
+                                region.model_dump(),
+                                mode="chat",
+                                label=region.name,
+                                deduplicate=True,
+                                pre_captured=(rgb_arr, curr_gray),
+                            )
+                            if res.get("empty"):
+                                empty_streak = min(empty_streak + 1, 4)
+                            else:
+                                empty_streak = 0
                 consecutive_errors = 0
             except asyncio.CancelledError:
                 raise
@@ -555,6 +936,5 @@ class ScreenOcrService:
                 await asyncio.sleep(min(30.0, 1.5 * (2 ** (consecutive_errors - 1))))
                 continue
 
-            # Adaptive gentle cooldown when background moves without any new chat lines
             sleep_sec = base_interval + min(empty_streak * 0.4, 1.6)
             await asyncio.sleep(sleep_sec)

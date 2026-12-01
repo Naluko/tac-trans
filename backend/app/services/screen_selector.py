@@ -211,6 +211,12 @@ def run_selector() -> dict[str, int] | None:
     return result
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """共用源码与冻结版入口，及时向父进程管道输出选择结果。"""
     sel = run_selector()
-    print(json.dumps(sel))
+    print(json.dumps(sel), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

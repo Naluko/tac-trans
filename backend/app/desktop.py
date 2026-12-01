@@ -1,19 +1,35 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import multiprocessing
 import os
 import socket
 import sys
 import threading
 import time
 
-import uvicorn
-import webview
-
-from app.main import app as fastapi_app
 from app.security import get_session_token, set_desktop_private_auth
-from app.services.key_sender import release_all_held_keys
-from app.services.window_ctrl import register_webview_window
+
+
+def _ensure_stdio_streams() -> None:
+    """Ensure stdout/stderr are non-None under windowless PyInstaller (console=False)."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def _show_startup_error(msg: str) -> None:
+    if getattr(sys, "frozen", False) and sys.platform == "win32":
+        try:
+            ctypes.WinDLL("user32", use_last_error=True).MessageBoxW(
+                None, msg, "TacTrans 启动失败", 0x10
+            )
+            return
+        except Exception:
+            pass
+    print(f"[错误] {msg}", file=sys.stderr)
 
 
 class _DesktopBridge:
@@ -43,25 +59,54 @@ def _wait_port(host: str, port: int, server_thread: threading.Thread, timeout: f
 
 
 def main() -> None:
+    multiprocessing.freeze_support()
+
     parser = argparse.ArgumentParser(description="TacTrans Native Desktop App")
+    parser.add_argument("--screen-selector", action="store_true")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18765)
     parser.add_argument("--width", type=int, default=920)
     parser.add_argument("--height", type=int, default=720)
     args = parser.parse_args()
 
+    # 框选子进程保留原始管道，并在导入主服务、音频及窗口依赖前退出。
+    if args.screen_selector:
+        from app.services.screen_selector import main as selector_main
+
+        raise SystemExit(selector_main())
+
+    import uvicorn
+    import webview
+
+    from app.main import app as fastapi_app
+    from app.services.key_sender import release_all_held_keys
+    from app.services.window_ctrl import (
+        APP_ICON_PATH,
+        apply_window_icon,
+        register_webview_window,
+        set_process_app_user_model_id,
+    )
+
+    _ensure_stdio_streams()
+    set_process_app_user_model_id("TacTrans.Desktop.App")
+
     if _is_port_open(args.host, args.port):
-        print(f"[错误] 端口 {args.host}:{args.port} 已被占用，请先关闭旧的 TacTrans 进程或改用其他端口。", file=sys.stderr)
+        _show_startup_error(
+            f"端口 {args.host}:{args.port} 已被占用，请先关闭旧的 TacTrans 进程或改用其他端口。"
+        )
         sys.exit(1)
 
     set_desktop_private_auth(True)
 
-    config = uvicorn.Config(
-        fastapi_app,
-        host=args.host,
-        port=args.port,
-        log_level="warning",
-    )
+    uvicorn_kwargs: dict[str, object] = {
+        "host": args.host,
+        "port": args.port,
+        "log_level": "warning",
+    }
+    if getattr(sys, "frozen", False) or sys.stderr is None:
+        uvicorn_kwargs["log_config"] = None
+
+    config = uvicorn.Config(fastapi_app, **uvicorn_kwargs)  # type: ignore[arg-type]
     server = uvicorn.Server(config)
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()
@@ -69,7 +114,7 @@ def main() -> None:
     try:
         _wait_port(args.host, args.port, server_thread)
     except RuntimeError as exc:
-        print(f"[错误] {exc}", file=sys.stderr)
+        _show_startup_error(str(exc))
         server.should_exit = True
         sys.exit(1)
 
@@ -89,8 +134,15 @@ def main() -> None:
     )
     register_webview_window(win, server)
 
+    icon_arg = str(APP_ICON_PATH) if APP_ICON_PATH.is_file() else None
+    if icon_arg is not None:
+        try:
+            win.events.shown += lambda: apply_window_icon(APP_ICON_PATH)
+        except Exception:
+            pass
+
     try:
-        webview.start(gui="edgechromium", debug=False)
+        webview.start(gui="edgechromium", debug=False, icon=icon_arg)
     finally:
         try:
             release_all_held_keys()

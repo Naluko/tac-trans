@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
@@ -16,6 +17,9 @@ from app.providers.tts import TtsClient
 from app.services.audio_in import TARGET_SR, pcm_f32_to_wav_bytes, resample_mono_f32
 from app.services.key_sender import hold_game_ptt_key
 from app.ws_hub import WsHub
+
+MAX_PENDING_RECORDINGS = 16
+MIN_RECORDING_SEC = 0.25
 
 
 def _resample_audio(audio: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
@@ -119,8 +123,15 @@ class VoiceOutService:
         self._pa_lock = threading.Lock()
         self._play_lock = asyncio.Lock()
         self._toggle_lock = asyncio.Lock()
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_PENDING_RECORDINGS)
+        self._worker: asyncio.Task | None = None
+        self._translating = 0
+        self._speaking = 0
         self._last_level_emit = 0.0
         self._channel_override: str | None = None
+        self._playback_stop = threading.Event()
+        self._speech_tasks: set[asyncio.Task] = set()
+        self._shutdown_task: asyncio.Task | None = None
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -129,8 +140,91 @@ class VoiceOutService:
         """Atomically start or stop PTT recording so rapid double-taps cannot race."""
         async with self._toggle_lock:
             if self._recording:
-                return await self.stop_and_broadcast()
+                result = await self._finish_capture()
+            else:
+                result = await asyncio.to_thread(self.start_recording, channel_override)
+        await self._broadcast_state()
+        return result
+
+    async def start_recording_ptt(self, channel_override: str | None = None) -> dict[str, Any]:
+        """Atomically start hold-to-talk recording under _toggle_lock."""
+        async with self._toggle_lock:
+            self._ensure_open()
+            if self._recording:
+                return {"recording": True}
             return await asyncio.to_thread(self.start_recording, channel_override)
+
+    async def stop_recording_ptt(self, expected_start: float | None = None) -> dict[str, Any]:
+        """Atomically stop hold-to-talk recording under _toggle_lock."""
+        async with self._toggle_lock:
+            if not self._recording or (expected_start is not None and expected_start != self._rec_started_at):
+                return {"skipped": True}
+            result = await self._finish_capture()
+        # 松键立即通知前端，且不在采集锁内等待 WebSocket 客户端。
+        await self._broadcast_state()
+        return result
+
+    def status(self) -> dict[str, Any]:
+        # 录音状态优先；上一句结束不能覆盖当前的采集状态。
+        busy = 'translating' if self._translating else 'speaking' if self._speaking else 'idle'
+        if busy == 'idle' and not self._queue.empty():
+            busy = 'translating'
+        return {'state': 'recording' if self._recording else busy, 'recording': self._recording,
+                'busy_stage': busy, 'pending': self._queue.qsize() + self._translating + self._speaking}
+
+    async def _broadcast_state(self) -> None:
+        await self.hub.broadcast('voice_out_status', self.status())
+
+    async def shutdown(self) -> None:
+        # 同一关闭任务承接重复调用；调用方取消等待也不能中断资源回收。
+        self._playback_stop.set()
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(self._shutdown())
+        await asyncio.shield(self._shutdown_task)
+
+    async def _shutdown(self) -> None:
+        async with self._toggle_lock:
+            await asyncio.to_thread(self.stop_recording_sync)
+        tasks = self._speech_tasks.copy()
+        if self._worker is not None:
+            tasks.add(self._worker)
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        while not self._queue.empty():
+            self._queue.get_nowait()
+            self._queue.task_done()
+        self._worker = None
+
+    def _ensure_open(self) -> None:
+        if self._playback_stop.is_set():
+            raise ValueError('语音服务已关闭')
+
+    @asynccontextmanager
+    async def _speech_session(self):
+        self._ensure_open()
+        task = asyncio.current_task()
+        self._speech_tasks.add(task)
+        try:
+            async with self._play_lock:
+                self._ensure_open()
+                yield
+        finally:
+            self._speech_tasks.discard(task)
+
+    async def _play_audio(self, audio: np.ndarray, sr: int, *, ptt_key, overrides) -> None:
+        # 取消协程不能杀死线程，必须等设备流关闭后再释放播放锁和忙碌状态。
+        playback = asyncio.create_task(asyncio.to_thread(self._play_to_targets, audio, sr, ptt_key, overrides))
+        cancelled = False
+        while not playback.done():
+            try:
+                await asyncio.shield(playback)
+            except asyncio.CancelledError:
+                cancelled = True
+        playback.result()
+        if cancelled:
+            raise asyncio.CancelledError
 
     def _close_input_stream(self, stream: sd.InputStream | None) -> None:
         if stream is None:
@@ -297,6 +391,7 @@ class VoiceOutService:
 
     def start_recording(self, channel_override: str | None = None) -> dict[str, Any]:
         with self._lock:
+            self._ensure_open()
             if self._recording:
                 return {"recording": True}
 
@@ -305,6 +400,7 @@ class VoiceOutService:
             self._chunks = []
             self._channel_override = channel_override
             self._rec_started_at = time.monotonic()
+            started_at = self._rec_started_at
             self._auto_stop_triggered = False
 
             def callback(indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
@@ -324,7 +420,7 @@ class VoiceOutService:
                         {"level": "info", "message": f"已达单次最长录音 {int(MAX_RECORDING_SEC)} 秒，自动结束并发送"},
                     )
                     if self._loop and self._loop.is_running():
-                        fut = asyncio.run_coroutine_threadsafe(self.stop_and_broadcast(), self._loop)
+                        fut = asyncio.run_coroutine_threadsafe(self.stop_recording_ptt(started_at), self._loop)
                         fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
 
             stream: sd.InputStream | None = None
@@ -382,10 +478,10 @@ class VoiceOutService:
                 raise last_exc or RuntimeError("无法打开麦克风设备")
 
             self._stream = stream
-            self.hub.emit_sync("voice_out_status", {"state": "recording", "recording": True})
+            self.hub.emit_sync('voice_out_status', self.status())
             return {"recording": True}
 
-    async def stop_and_broadcast(self) -> dict[str, Any]:
+    async def _finish_capture(self) -> dict[str, Any]:
         with self._lock:
             if not self._recording:
                 return {"skipped": True}
@@ -399,41 +495,44 @@ class VoiceOutService:
             self._channel_override = None
 
         await asyncio.to_thread(self._close_input_stream, stream)
-        await self.hub.broadcast("voice_out_status", {"state": "translating", "recording": False})
-
-        if not chunks or rec_sr <= 0:
-            await self.hub.broadcast("voice_out_status", {"state": "idle", "recording": False})
+        if self._playback_stop.is_set():
+            return {'skipped': True}
+        if rec_sr <= 0 or sum(chunk.size for chunk in chunks) < rec_sr * MIN_RECORDING_SEC:
             return {"empty": True}
+        if self._queue.full():
+            await self._broadcast_state()
+            raise ValueError('语音队列已满，本句未发送')
+        self._queue.put_nowait((chunks, rec_sr, channel_override))
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.create_task(self._drain_queue())
+        return {'queued': True}
 
-        mono = np.concatenate(chunks)
-        if mono.size / float(rec_sr) < 0.25:
-            await self.hub.broadcast("voice_out_status", {"state": "idle", "recording": False})
-            return {"empty": True}
+    async def _drain_queue(self) -> None:
+        # 单个消费者保证 STT 和播报均按松键顺序进行，采集无需等待。
+        while not self._queue.empty():
+            chunks, rec_sr, channel = self._queue.get_nowait()
+            try:
+                await self._process_recording(np.concatenate(chunks), rec_sr, channel)
+            except Exception as exc:
+                await self.hub.broadcast('toast', {'level': 'error', 'message': f'语音报点失败: {exc}'})
+            finally:
+                self._queue.task_done()
 
+    async def _process_recording(self, mono: np.ndarray, rec_sr: int, channel_override: str | None) -> None:
+        self._translating += 1
         try:
+            await self._broadcast_state()
             mono_16k = resample_mono_f32(mono, rec_sr, TARGET_SR)
             wav_bytes = pcm_f32_to_wav_bytes(mono_16k, TARGET_SR)
             style = self.cfg_mgr.config.voice_out.speech_style
             res = await self.stt.speech_to_translated(wav_bytes, direction="zh_to_target", style=style)
-            if res.get("empty") or not res.get("translated"):
-                await self.hub.broadcast("voice_out_status", {"state": "idle", "recording": False})
-                return {"empty": True}
-
-            target_text = res["translated"]
-            chinese = res["original"]
-            stt_ms = res["latency_ms"]
-
-            return await self.speak_target_direct(
-                target_text=target_text,
-                zh_text=chinese,
-                extra_latency_ms=stt_ms,
-                source="mic",
-                channel_override=channel_override,
-            )
-        except Exception as exc:
-            await self.hub.broadcast("voice_out_status", {"state": "idle", "recording": False})
-            await self.hub.broadcast("toast", {"level": "error", "message": f"语音报点失败: {exc}"})
-            raise
+        finally:
+            self._translating -= 1
+            await self._broadcast_state()
+        if not res.get('empty') and res.get('translated'):
+            await self.speak_target_direct(res['translated'], zh_text=res['original'],
+                                          extra_latency_ms=res['latency_ms'], source='mic',
+                                          channel_override=channel_override)
 
     def _resolve_game_ptt_key(self, channel_override: str | None = None) -> tuple[str | None, str]:
         cfg = self.cfg_mgr.config.voice_out
@@ -455,15 +554,17 @@ class VoiceOutService:
         channel_override: str | None = None,
         tts_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        self._ensure_open()
         target_text = target_text.strip()
         if not target_text:
             return {"empty": True}
 
         ov = tts_overrides or {}
         is_preview = source == "preview"
-        async with self._play_lock:
-            await self.hub.broadcast("voice_out_status", {"state": "speaking", "recording": False})
+        async with self._speech_session():
+            self._speaking += 1
             try:
+                await self._broadcast_state()
                 lang = str(ov.get("target_language") or "") or None
                 engine = str(ov.get("tts_engine") or "") or None
                 ds_voice = str(ov.get("deepseek_tts_voice") or "") or None
@@ -476,6 +577,24 @@ class VoiceOutService:
                 rate = str(ov.get("tts_rate") or "") or None
                 pitch = str(ov.get("tts_pitch") or "") or None
 
+                doubao_ov = {
+                    k: ov[k]
+                    for k in (
+                        "doubao_tts_auth_mode",
+                        "doubao_tts_app_id",
+                        "doubao_tts_access_key",
+                        "doubao_tts_resource_id",
+                        "doubao_tts_voice",
+                        "doubao_tts_voice_ru",
+                        "doubao_tts_language",
+                        "doubao_tts_similarity",
+                        "doubao_tts_speech_rate",
+                        "doubao_tts_loudness_rate",
+                        "doubao_tts_pitch",
+                    )
+                    if k in ov
+                } or None
+
                 audio, sr, tts_ms = await self.tts.synthesize_pcm(
                     target_text,
                     voice=voice,
@@ -484,6 +603,9 @@ class VoiceOutService:
                     lang=lang,
                     tts_engine=engine,
                     deepseek_tts_voice=ds_voice,
+                    doubao_overrides=doubao_ov,
+                    strict_engine=is_preview,
+                    use_cache=not is_preview,
                 )
                 ptt_key, ptt_label = (None, "") if is_preview else self._resolve_game_ptt_key(channel_override)
 
@@ -501,13 +623,14 @@ class VoiceOutService:
                     self.hub.record_history("voice_out", item)
                     await self.hub.broadcast("voice_out_result", item)
 
-                await asyncio.to_thread(self._play_to_targets, audio, sr, ptt_key, ov)
+                await self._play_audio(audio, sr, ptt_key=ptt_key, overrides=ov)
                 return item
             except Exception as exc:
                 await self.hub.broadcast("toast", {"level": "error", "message": f"外语语音合成/播放失败: {exc}"})
                 raise
             finally:
-                await self.hub.broadcast("voice_out_status", {"state": "idle", "recording": False})
+                self._speaking -= 1
+                await self._broadcast_state()
 
     def _play_to_targets(
         self,
@@ -516,6 +639,8 @@ class VoiceOutService:
         ptt_key: str | None = None,
         device_overrides: dict[str, Any] | None = None,
     ) -> None:
+        if self._playback_stop.is_set():
+            return
         cfg = self.cfg_mgr.config.voice_out
         ov = device_overrides or {}
         vmic_idx_cfg = ov["virtual_mic_device_index"] if "virtual_mic_device_index" in ov else cfg.virtual_mic_device_index
@@ -547,9 +672,6 @@ class VoiceOutService:
         if not targets:
             targets.append((_resolve_preferred_default_output(), 0.9))
 
-        duration_sec = (audio.shape[0] / float(src_sr)) if src_sr > 0 and audio.size else 0.0
-        join_timeout = max(20.0, duration_sec + 6.0)
-
         with hold_game_ptt_key(ptt_key, lead_ms=cfg.game_ptt_lead_ms, tail_ms=cfg.game_ptt_tail_ms):
             threads: list[threading.Thread] = []
             for dev_idx, gain in targets:
@@ -561,10 +683,13 @@ class VoiceOutService:
                 t.start()
                 threads.append(t)
 
+            # 子线程在音频块边界响应停止；全部结束后才允许释放游戏按键。
             for t in threads:
-                t.join(timeout=join_timeout)
+                t.join()
 
     def _play_single_device(self, audio: np.ndarray, src_sr: int, dev_idx: int | None) -> None:
+        if self._playback_stop.is_set():
+            return
         stream: sd.OutputStream | None = None
         try:
             dev_info = sd.query_devices(dev_idx, kind="output") if dev_idx is not None else sd.query_devices(kind="output")
@@ -587,6 +712,8 @@ class VoiceOutService:
                 try:
                     candidate_buf = _match_channels(resampled, target_ch)
                     with self._pa_lock:
+                        if self._playback_stop.is_set():
+                            return
                         stream = sd.OutputStream(
                             device=dev_idx,
                             samplerate=dst_sr,
@@ -613,6 +740,8 @@ class VoiceOutService:
 
             total = prepared.shape[0]
             for pos in range(0, total, block):
+                if self._playback_stop.is_set():
+                    break
                 chunk = prepared[pos : pos + block]
                 stream.write(chunk)
         except Exception as exc:
@@ -621,7 +750,12 @@ class VoiceOutService:
             if stream is not None:
                 with self._pa_lock:
                     try:
-                        stream.stop()
-                        stream.close()
+                        # 关闭时丢弃剩余缓冲，不等待整段音频播放完成。
+                        stream.abort() if self._playback_stop.is_set() else stream.stop()
                     except Exception:
                         pass
+                    finally:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass

@@ -4,15 +4,29 @@ import ctypes
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
+from app.config import BUNDLE_DIR
 from app.services.key_sender import release_all_held_keys
+
+
+def _resolve_app_icon_path() -> Path:
+    if getattr(sys, "frozen", False):
+        bundled = BUNDLE_DIR / "app" / "assets" / "tactrans.ico"
+        if bundled.is_file():
+            return bundled
+    return Path(__file__).resolve().parent.parent / "assets" / "tactrans.ico"
+
+
+APP_ICON_PATH = _resolve_app_icon_path()
 
 _WEBVIEW_WINDOW: Any = None
 _UVICORN_SERVER: Any = None
 _IS_MAXIMIZED: bool = False
 _RESIZE_LOCK = threading.Lock()
 _RESIZE_ACTIVE: bool = False
+_WINDOW_HICONS: list[int] = []
 
 _VALID_RESIZE_EDGES = {"n", "s", "e", "w", "ne", "nw", "se", "sw"}
 
@@ -61,6 +75,29 @@ if sys.platform == "win32":
     _USER32.SetWindowPos.restype = ctypes.c_bool
     _USER32.IsZoomed.argtypes = [ctypes.c_void_p]
     _USER32.IsZoomed.restype = ctypes.c_bool
+    _USER32.LoadImageW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.c_uint,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    _USER32.LoadImageW.restype = ctypes.c_void_p
+    _USER32.SendMessageW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    ]
+    _USER32.SendMessageW.restype = ctypes.c_ssize_t
+    _USER32.DestroyIcon.argtypes = [ctypes.c_void_p]
+    _USER32.DestroyIcon.restype = ctypes.c_bool
+    _USER32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _USER32.GetSystemMetrics.restype = ctypes.c_int
+    _SHELL32 = ctypes.WinDLL("shell32", use_last_error=True)
+    _SHELL32.SetCurrentProcessExplicitAppUserModelID.argtypes = [ctypes.c_wchar_p]
+    _SHELL32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
     try:
         _USER32.GetDpiForWindow.argtypes = [ctypes.c_void_p]
         _USER32.GetDpiForWindow.restype = ctypes.c_uint
@@ -68,6 +105,7 @@ if sys.platform == "win32":
         pass
 else:
     _USER32 = None
+    _SHELL32 = None
 
 
 def compute_resized_rect(
@@ -116,6 +154,67 @@ def _get_webview_hwnd() -> int | None:
     except Exception:
         pass
     return None
+
+
+def set_process_app_user_model_id(app_id: str = "TacTrans.Desktop.App") -> bool:
+    """Set explicit Windows AppUserModelID so the taskbar uses TacTrans's icon instead of python.exe."""
+    if sys.platform != "win32" or _SHELL32 is None:
+        return False
+    try:
+        return _SHELL32.SetCurrentProcessExplicitAppUserModelID(app_id) == 0
+    except Exception:
+        return False
+
+
+def apply_window_icon(icon_path: Path | str | None = None) -> bool:
+    """Apply multi-size .ico to the active Win32 window via WM_SETICON (small & big)."""
+    global _WINDOW_HICONS
+    if sys.platform != "win32" or _USER32 is None:
+        return False
+
+    path = Path(icon_path) if icon_path is not None else APP_ICON_PATH
+    if not path.is_file():
+        return False
+
+    hwnd = _get_webview_hwnd()
+    if not hwnd:
+        return False
+
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x0010
+    WM_SETICON = 0x0080
+    ICON_SMALL = 0
+    ICON_BIG = 1
+    SM_CXICON, SM_CYICON = 11, 12
+    SM_CXSMICON, SM_CYSMICON = 49, 50
+
+    sm_w = max(16, int(_USER32.GetSystemMetrics(SM_CXSMICON) or 16))
+    sm_h = max(16, int(_USER32.GetSystemMetrics(SM_CYSMICON) or 16))
+    lg_w = max(32, int(_USER32.GetSystemMetrics(SM_CXICON) or 32))
+    lg_h = max(32, int(_USER32.GetSystemMetrics(SM_CYICON) or 32))
+
+    h_small = _USER32.LoadImageW(None, str(path), IMAGE_ICON, sm_w, sm_h, LR_LOADFROMFILE)
+    h_big = _USER32.LoadImageW(None, str(path), IMAGE_ICON, lg_w, lg_h, LR_LOADFROMFILE)
+
+    new_icons: list[int] = []
+    if h_small:
+        _USER32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, int(h_small))
+        new_icons.append(int(h_small))
+    if h_big:
+        _USER32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, int(h_big))
+        new_icons.append(int(h_big))
+
+    if not new_icons:
+        return False
+
+    old_icons = _WINDOW_HICONS
+    _WINDOW_HICONS = new_icons
+    for old_h in old_icons:
+        try:
+            _USER32.DestroyIcon(old_h)
+        except Exception:
+            pass
+    return True
 
 
 def _apply_opacity(hwnd: int, opacity: float) -> float:
