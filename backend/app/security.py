@@ -24,7 +24,9 @@ def is_desktop_private_auth() -> bool:
 
 _BEARER_SECRET_RE = re.compile(r"(Bearer\s+)[^\s\"'`,;]+", re.IGNORECASE)
 _SK_SECRET_RE = re.compile(r"\b(sk-[A-Za-z0-9_\-]{8,})\b")
+_GEMINI_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b")
 _API_KEY_KV_RE = re.compile(r"(api[_-]?key\s*[=:]\s*[\"']?)([^\s\"'`,;&]+)", re.IGNORECASE)
+_X_API_HEADER_RE = re.compile(r"(x-api-(?:access-)?key\s*[:=]\s*[\"']?)([^\s\"'`,;&]+)", re.IGNORECASE)
 
 
 def redact_secrets(text: str) -> str:
@@ -33,6 +35,8 @@ def redact_secrets(text: str) -> str:
         return ""
     masked = _BEARER_SECRET_RE.sub(r"\1****", text)
     masked = _SK_SECRET_RE.sub("sk-****", masked)
+    masked = _GEMINI_KEY_RE.sub("AIza****", masked)
+    masked = _X_API_HEADER_RE.sub(r"\1****", masked)
     masked = _API_KEY_KV_RE.sub(r"\1****", masked)
     return masked
 

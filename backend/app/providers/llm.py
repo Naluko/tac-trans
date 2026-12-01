@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import re
 import time
@@ -9,11 +10,226 @@ from typing import Any
 
 import httpx
 
-from app.config import ConfigManager, validate_api_base_url
+from app.config import PROVIDER_PRESETS, ConfigManager, validate_api_base_url
 from app.providers.http_client import get_http_client
 from app.security import redact_secrets
 
 _RETRYABLE_STATUS = {429, 502, 503, 504}
+_FALLBACK_1X1_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+)
+
+_EMBEDDING_HINTS = ("embed", "bge-", "gte-", "bce-", "rerank")
+_TTS_HINTS = ("-tts", "tts-", "cosyvoice", "fish-speech", "kokoro", "sambert", "index-tts", "f5-tts")
+_IMAGE_GEN_HINTS = (
+    "flux",
+    "sdxl",
+    "stable-diffusion",
+    "kolors",
+    "wanx",
+    "wan2.",
+    "cogview",
+    "dall-e",
+    "imagen",
+    "seedream",
+    "seedance",
+    "kling",
+    "vidu",
+    "cogvideo",
+    "jimeng",
+    "midjourney",
+    "janus-pro",
+)
+_STT_HINTS = (
+    "sensevoice",
+    "whisper",
+    "telespeech",
+    "paraformer",
+    "fun-asr",
+    "glm-asr",
+    "deepseek-asr",
+    "transcribe",
+    "bigasr",
+    "seedasr",
+    ".sauc.",
+    ".auc",
+)
+_OMNI_HINTS = (
+    "qwen-omni",
+    "qwen2.5-omni",
+    "qwen3-omni",
+    "gemini-2.",
+    "gemini-1.5",
+    "gemini-2.5",
+    "gemini-3",
+    "gpt-4o-audio",
+)
+_VLM_HINTS = (
+    "-vl",
+    "_vl",
+    "vision",
+    "qvq",
+    "glm-4v",
+    "glm-4.1v",
+    "glm-4.5v",
+    "glm-4.6v",
+    "glm-4.7v",
+    "internvl",
+    "minicpm-v",
+    "pixtral",
+    "llava",
+    "deepseek-vl",
+    "deepseek-ocr",
+    "deepseek-flash",
+    "kimi-vl",
+    "step-1v",
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-5",
+    "claude-3",
+    "claude-4",
+    "claude-sonnet-4",
+    "claude-opus-4",
+    "doubao-seed-1-6",
+    "doubao-seed-1.6",
+    "ui-tars",
+)
+_LLM_PURE_HINTS = (
+    "deepseek-pro",
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "deepseek-coder",
+    "deepseek-r1",
+    "deepseek-v3",
+    "deepseek-v2",
+    "qwen",
+    "glm-",
+    "doubao-1-5-lite",
+    "doubao-1-5-pro",
+    "doubao-pro",
+    "doubao-lite",
+    "minimax",
+    "abab",
+    "llama",
+    "mistral",
+    "yi-",
+    "baichuan",
+    "internlm",
+    "moonshot",
+    "kimi-k2",
+    "o1-",
+    "o3-",
+    "gpt-3.5",
+)
+_REASONING_HINTS = ("reasoner", "-r1", "r1-", "qwq", "glm-z1", "o1-", "o3-")
+
+
+def _make_test_png_b64() -> str:
+    """Create a tiny valid 64x64 PNG test image with 'A' in memory for VLM capability verification."""
+    try:
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGB", (64, 64), (24, 32, 48))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((4, 4, 59, 59), outline=(120, 210, 255), width=2)
+        draw.text((26, 24), "A", fill=(255, 255, 255))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return _FALLBACK_1X1_PNG_B64
+
+
+def classify_model_capabilities(
+    provider_id: str,
+    model_id: str,
+    raw_entry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Classify a model ID's modalities (llm/vlm/stt/embedding/tts/image_gen) from metadata and naming rules."""
+    mid = (model_id or "").strip()
+    low = mid.lower()
+    meta = raw_entry if isinstance(raw_entry, dict) else {}
+
+    # 0. Gemini embedding-only check via supportedGenerationMethods
+    gen_methods = meta.get("supportedGenerationMethods")
+    if isinstance(gen_methods, list) and gen_methods:
+        methods_low = [str(m).lower() for m in gen_methods]
+        if any("embed" in m for m in methods_low) and not any("generatecontent" in m for m in methods_low):
+            return {"id": mid, "capabilities": ["embedding"], "label": "向量/重排"}
+
+    # 1. Non-chat specialized models first so they never pollute chat/vision/ASR dropdowns
+    if any(h in low for h in _EMBEDDING_HINTS):
+        caps = ["rerank"] if "rerank" in low else ["embedding"]
+        return {"id": mid, "capabilities": caps, "label": "向量/重排"}
+    if any(h in low for h in _TTS_HINTS):
+        return {"id": mid, "capabilities": ["tts"], "label": "语音合成"}
+    if any(h in low for h in _IMAGE_GEN_HINTS):
+        return {"id": mid, "capabilities": ["image_gen"], "label": "绘图/视频"}
+    if any(h in low for h in _STT_HINTS):
+        return {"id": mid, "capabilities": ["stt"], "label": "语音识别"}
+
+    caps_set: set[str] = set()
+    preset = PROVIDER_PRESETS.get((provider_id or "").strip(), {})
+
+    # 2. Native metadata input_modalities & preset registry
+    raw_mods = meta.get("input_modalities") or (
+        meta.get("architecture", {}).get("input_modalities")
+        if isinstance(meta.get("architecture"), dict)
+        else None
+    )
+    has_explicit_modalities = isinstance(raw_mods, list) and len(raw_mods) > 0
+    if has_explicit_modalities:
+        mods_low = {str(x).lower() for x in raw_mods}
+        if "image" in mods_low:
+            caps_set.add("vlm")
+        if "audio" in mods_low:
+            caps_set.add("stt")
+        if "text" in mods_low:
+            caps_set.add("llm")
+
+    for stt_opt in preset.get("recommended_stt") or []:
+        if isinstance(stt_opt, dict) and str(stt_opt.get("model") or "").strip().lower() == low:
+            if stt_opt.get("mode") == "chat_audio":
+                caps_set.update(("llm", "vlm", "stt"))
+            else:
+                caps_set.add("stt")
+    if any(str(v).strip().lower() == low for v in (preset.get("recommended_vlm") or [])):
+        caps_set.update(("llm", "vlm"))
+
+    # 3. Omni -> Vision -> Explicit pure-text rules
+    is_omni = any(h in low for h in _OMNI_HINTS)
+    is_vlm = is_omni or any(h in low for h in _VLM_HINTS)
+    is_reasoning = any(h in low for h in _REASONING_HINTS)
+
+    if is_omni:
+        caps_set.update(("llm", "vlm", "stt"))
+    elif is_vlm:
+        caps_set.update(("llm", "vlm"))
+    elif any(h in low for h in _LLM_PURE_HINTS):
+        caps_set.add("llm")
+        if is_reasoning:
+            caps_set.add("reasoning")
+    elif any(str(v).strip().lower() == low for v in (preset.get("recommended_llm") or [])):
+        caps_set.add("llm")
+        if is_reasoning:
+            caps_set.add("reasoning")
+
+    ordered = [c for c in ("llm", "vlm", "stt", "reasoning") if c in caps_set]
+    if not ordered:
+        return {"id": mid, "capabilities": ["unknown"], "label": "未标注"}
+
+    if "vlm" in caps_set and "stt" in caps_set:
+        label = "全模态(图/音/文)"
+    elif "vlm" in caps_set:
+        label = "视觉+文本"
+    elif "stt" in caps_set and "llm" not in caps_set:
+        label = "语音识别"
+    elif "reasoning" in caps_set:
+        label = "纯文本·推理"
+    else:
+        label = "纯文本"
+
+    return {"id": mid, "capabilities": ordered, "label": label}
 
 
 def _extract_json(text: str) -> dict[str, Any] | None:
@@ -129,25 +345,134 @@ class LlmClient:
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
+        capability: str = "llm",
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
-        def_url, def_key, def_model = self.cfg_mgr.resolve_llm()
-        use_url = validate_api_base_url(base_url) if (base_url and base_url.strip()) else def_url
-        use_key = api_key.strip() if (api_key and api_key.strip()) else def_key
+        resolve = self.cfg_mgr.resolve_vlm if capability == 'vlm' else self.cfg_mgr.resolve_llm
+        _, _, def_model = resolve()
+        use_url, use_key = self.cfg_mgr.probe_target(capability, base_url=base_url, api_key=api_key)
         use_model = model.strip() if (model and model.strip()) else def_model
+        if capability == "vlm":
+            messages: list[dict[str, Any]] = [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{_make_test_png_b64()}"},
+                        },
+                        {"type": "text", "text": "If you can see this image, reply with OK only."},
+                    ],
+                }
+            ]
+        else:
+            messages = [{"role": "user", "content": "Reply with OK only."}]
         reply = await self._post_chat(
             use_url,
             use_key,
             {
                 "model": use_model,
-                "messages": [{"role": "user", "content": "Reply with OK only."}],
+                "messages": messages,
                 "max_tokens": 16,
                 "temperature": 0,
             },
             timeout=15.0,
         )
         ms = int((time.perf_counter() - t0) * 1000)
-        return {"ok": True, "model": use_model, "latency_ms": ms, "reply": reply[:60]}
+        return {"ok": True, "model": use_model, "capability": capability, "latency_ms": ms, "reply": reply[:60]}
+
+    async def list_models(
+        self,
+        provider: str | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch latest model IDs from provider's /models endpoint, with clean built-in fallback."""
+        pid = (provider or self.cfg_mgr.config.api.llm_provider or self.cfg_mgr.config.api.preset or "").strip()
+        preset_meta = PROVIDER_PRESETS.get(pid, {})
+        builtin: list[str] = []
+        for field in ("recommended_llm", "recommended_vlm"):
+            for m in preset_meta.get(field) or []:
+                if isinstance(m, str) and m.strip() and m not in builtin:
+                    builtin.append(m.strip())
+        for item in preset_meta.get("recommended_stt") or []:
+            if isinstance(item, dict) and item.get("model"):
+                m = str(item["model"]).strip()
+                if m and m not in builtin:
+                    builtin.append(m)
+
+        if pid == "doubao_speech":
+            return {
+                "models": builtin,
+                "model_items": [classify_model_capabilities(pid, m) for m in builtin],
+                "source": "builtin",
+                "count": len(builtin),
+                "message": "已载入火山豆包语音内置通道列表",
+            }
+
+        use_url, use_key = self.cfg_mgr.probe_target('llm', provider, base_url=base_url, api_key=api_key)
+
+        url = f"{use_url.rstrip('/')}/models"
+        headers = {"Authorization": f"Bearer {use_key}"}
+        client = get_http_client()
+        try:
+            resp = await client.get(url, headers=headers, timeout=12.0)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"拉取模型列表网络失败: {exc}") from exc
+
+        if resp.status_code in (401, 403):
+            raise RuntimeError(f"API Key 鉴权失败 ({resp.status_code})，请检查密钥是否有效")
+        if resp.status_code in (404, 405, 501):
+            return {
+                "models": builtin,
+                "model_items": [classify_model_capabilities(pid, m) for m in builtin],
+                "source": "fallback",
+                "count": len(builtin),
+                "message": "该接口未开放 /models 端点，已使用内置推荐列表",
+            }
+        if resp.status_code >= 400:
+            raise RuntimeError(f"拉取模型列表失败 ({resp.status_code}): {redact_secrets(resp.text[:220])}")
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"模型列表返回非 JSON 响应: {redact_secrets(resp.text[:160])}") from exc
+
+        remote_ids: list[str] = []
+        raw_map: dict[str, dict[str, Any]] = {}
+        raw_list = data.get("data") if isinstance(data, dict) else None
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if isinstance(entry, dict) and entry.get("id"):
+                    mid = str(entry["id"]).strip()
+                    remote_ids.append(mid)
+                    raw_map[mid] = entry
+        elif isinstance(data, dict) and isinstance(data.get("models"), list):
+            for entry in data["models"]:
+                if isinstance(entry, dict):
+                    raw_id = str(entry.get("id") or entry.get("name") or "").strip()
+                    if raw_id.startswith("models/"):
+                        raw_id = raw_id[len("models/") :]
+                    if raw_id:
+                        remote_ids.append(raw_id)
+                        raw_map[raw_id] = entry
+
+        merged = list(dict.fromkeys(sorted(set(remote_ids), key=lambda s: s.lower())))
+        if not merged:
+            return {
+                "models": builtin,
+                "model_items": [classify_model_capabilities(pid, m) for m in builtin],
+                "source": "fallback",
+                "count": len(builtin),
+                "message": "远端未返回可用模型，已保留内置推荐列表",
+            }
+        return {
+            "models": merged,
+            "model_items": [classify_model_capabilities(pid, m, raw_map.get(m)) for m in merged],
+            "source": "remote",
+            "count": len(merged),
+            "message": f"已同步 {len(merged)} 个最新模型",
+        }
 
     async def translate_screenshot(
         self,
@@ -169,12 +494,14 @@ class LlmClient:
                 f"常见术语参考：{glossary}\n"
                 "严格要求：\n"
                 "1. 必须逐行覆盖截图中所有新出现的英语、俄语及英俄混杂聊天内容，严禁漏译其中任何一行或任何一种语言。\n"
-                "2. 忽略无意义的画面噪点、血量/弹药数字或无法辨认的残影。\n"
-                "3. 如果用户提供了“已翻译过的历史消息列表”，请跳过这些已经出现过的消息，只输出新出现的消息。\n"
-                "4. JSON 中的 \"orig\" 字段必须【原样保留原始语种文字】（俄语必须保留俄语西里尔字母，英语保留英语，英俄混杂保持原样，绝对禁止把俄语改写或翻译成英文）。\n"
-                "5. 如果没有任何新的有效外语消息（或只有中文/已翻译消息），返回 {\"entries\": []}。\n"
-                "6. 严格输出 JSON，不要输出多余解释，格式：\n"
-                "{\"entries\": [{\"speaker\": \"玩家名或空字符串\", \"orig\": \"原语种原文(保留俄语/英语原样)\", \"zh\": \"地道中文翻译\"}]}"
+                "2. 游戏聊天每条消息通常带有 [队伍]/[全部]/[小队]/[本地] 等频道标签或“玩家名:”前缀；如果一句话折行占了多行，请合并为完整一句话输出一条 JSON，不要拆成两条。\n"
+                "3. speaker 字段只填纯玩家名（不要包含 [队伍]/[全部]/[] 等频道标签）；系统提示留空字符串。\n"
+                "4. 忽略无意义的画面噪点、血量/弹药数字或无法辨认的残影。\n"
+                "5. 如果用户提供了“已翻译过的历史消息列表”，请跳过这些已经出现过的消息，只输出新出现的消息。\n"
+                "6. JSON 中的 \"orig\" 字段必须【原样保留原始语种文字】（俄语必须保留俄语西里尔字母，英语保留英语，英俄混杂保持原样，绝对禁止把俄语改写或翻译成英文）。\n"
+                "7. 如果没有任何新的有效外语消息（或只有中文/已翻译消息），返回 {\"entries\": []}。\n"
+                "8. 严格输出 JSON，不要输出多余解释，格式：\n"
+                "{\"entries\": [{\"speaker\": \"纯玩家名或空字符串\", \"orig\": \"原语种原文(保留俄语/英语原样)\", \"zh\": \"地道中文翻译\"}]}"
             )
         else:
             instruction = (
@@ -243,12 +570,14 @@ class LlmClient:
             f"常见术语参考：{glossary}\n"
             "严格要求：\n"
             "1. 每一条有效输入行都必须逐条翻译输出，严禁只翻译英语漏掉俄语、或只翻译其中一部分。\n"
-            "2. 自动忽略纯乱码、纯数字或不是外语消息的噪点行。\n"
-            "3. 结合游戏语境修正轻微 OCR 拼写/同形字偏差（如俄语中的拉丁字母误认或反之），并翻译为地道、简短的中文玩家用语。\n"
-            "4. JSON 中的 \"orig\" 字段必须【保留原语种原文】（俄语保留西里尔字母，英语保留英语，英俄混杂保持原样，绝对禁止把俄语翻译或改写成英文）。\n"
-            "5. 如果没有任何需要翻译的有效外语消息，返回 {\"entries\": []}。\n"
-            "6. 严格输出 JSON，不要输出多余解释，格式：\n"
-            "{\"entries\": [{\"speaker\": \"玩家名或空字符串\", \"orig\": \"整理后的原语种原文(保留俄语/英语)\", \"zh\": \"地道中文翻译\"}]}"
+            "2. 游戏聊天消息通常带有 [队伍]/[全部]/[小队]/[本地] 等频道标签或“玩家名:”前缀；如果输入中仍存在同一句话折行延续到下一行的残余句，请智能合并为一整句输出一条 JSON，不要拆成两句。\n"
+            "3. speaker 字段只填纯玩家名（不要包含 [队伍]/[全部]/[] 等频道标签）；无玩家名则留空。\n"
+            "4. 自动忽略纯乱码、纯数字或不是外语消息的噪点行。\n"
+            "5. 结合游戏语境修正轻微 OCR 拼写/同形字偏差（如俄语中的拉丁字母误认或反之），并翻译为地道、简短的中文玩家用语。\n"
+            "6. JSON 中的 \"orig\" 字段必须【保留原语种原文】（俄语保留西里尔字母，英语保留英语，英俄混杂保持原样，绝对禁止把俄语翻译或改写成英文）。\n"
+            "7. 如果没有任何需要翻译的有效外语消息，返回 {\"entries\": []}。\n"
+            "8. 严格输出 JSON，不要输出多余解释，格式：\n"
+            "{\"entries\": [{\"speaker\": \"纯玩家名或空字符串\", \"orig\": \"整理后的原语种原文(保留俄语/英语)\", \"zh\": \"地道中文翻译\"}]}"
         )
         numbered = "\n".join(f"{idx + 1}. {line}" for idx, line in enumerate(lines))
         raw = await self._post_chat(
@@ -282,6 +611,7 @@ class LlmClient:
             f"你是「{game_name}」实时语音同声传译。把队友的英语或俄语口语/报点直接翻译成极简、地道的中文玩家用语。\n"
             f"黑话参考：{glossary}\n"
             "规则：只输出最终中文译文，不要加引号、括号解释或多余前缀。"
+            "如果输入包含 [说话人1]、[说话人2] 等说话人标记，请保留对应标记并逐行翻译。"
         )
         zh = await self._post_chat(
             base_url,
@@ -365,10 +695,21 @@ class LlmClient:
         wav_bytes: bytes,
         direction: str = "en_to_zh",
         style: str = "callout",
+        *,
+        base_url_override: str | None = None,
+        api_key_override: str | None = None,
+        model_override: str | None = None,
     ) -> dict[str, Any]:
         """End-to-end audio understanding + translation via multimodal chat completions (e.g. Qwen-Omni)."""
         t0 = time.perf_counter()
-        base_url, api_key, model, _ = self.cfg_mgr.resolve_stt()
+        def_url, def_key, def_model, _ = self.cfg_mgr.resolve_stt()
+        base_url = (
+            validate_api_base_url(base_url_override)
+            if (base_url_override and base_url_override.strip())
+            else def_url
+        )
+        api_key = api_key_override.strip() if (api_key_override and api_key_override.strip()) else def_key
+        model = model_override.strip() if (model_override and model_override.strip()) else def_model
         game_name, glossary = self.cfg_mgr.get_glossary()
         b64 = base64.b64encode(wav_bytes).decode("ascii")
 

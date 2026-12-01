@@ -17,11 +17,16 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.config import (
+    BUNDLE_DIR,
+    COMBO_PRESETS,
     DEEPSEEK_TTS_VOICES,
+    DOUBAO_TTS_RESOURCES,
+    DOUBAO_TTS_VOICES,
+    DOUBAO_TTS_VOICES_V2,
+    DOUBAO_TTS_VOICES_V3,
     GAME_PROFILES,
     GAME_QUICK_PHRASES,
     PROVIDER_PRESETS,
-    ROOT_DIR,
     TTS_VOICES,
     TTS_VOICES_RU,
     ConfigManager,
@@ -34,7 +39,7 @@ from app.providers.tts import TtsClient
 from app.security import get_session_token, is_desktop_private_auth, is_masked_secret, is_valid_session_token
 from app.services.audio_in import TeammateAudioService
 from app.services.audio_probe import probe_audio_endpoints
-from app.services.hotkeys import HotkeyService
+from app.services.hotkeys import HotkeyService, validate_hotkey_spec
 from app.services.key_sender import release_all_held_keys
 from app.services.screen_ocr import ScreenOcrService
 from app.services.text_trans import TextTransService
@@ -159,7 +164,7 @@ async def lifespan(_app: FastAPI):
         await asyncio.gather(*pending_prewarm, return_exceptions=True)
     hotkey_service.stop()
     await asyncio.to_thread(audio_in_service.close)
-    await asyncio.to_thread(voice_out_service.stop_recording_sync)
+    await voice_out_service.shutdown()
     release_all_held_keys()
     await ocr_service.stop_monitor()
     await close_http_client()
@@ -226,8 +231,20 @@ class ClearHistoryReq(BaseModel):
 
 
 class TestApiReq(BaseModel):
+    provider: str | None = None
     base_url: str | None = None
     api_key: str | None = None
+    model: str | None = None
+    capability: Literal["llm", "vlm"] = "llm"
+
+
+class TestSttReq(BaseModel):
+    provider: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    app_id: str | None = None
+    auth_mode: Literal["api_key", "legacy_app"] | None = None
+    stt_mode: Literal["deepseek_asr", "doubao_asr", "chat_audio", "transcriptions"] | None = None
     model: str | None = None
 
 
@@ -245,7 +262,8 @@ def _current_status() -> dict[str, Any]:
         "ocr_monitoring": ocr_service.is_monitoring,
         "audio_in_running": audio_in_service.is_running,
         "voice_out_recording": voice_out_service.is_recording,
-        "has_api_key": bool(cfg_mgr.config.api.api_key.strip()),
+        "voice_out": voice_out_service.status(),
+        "has_api_key": cfg_mgr.has_any_api_key(),
     }
 
 
@@ -259,11 +277,16 @@ async def bootstrap() -> dict[str, Any]:
     return {
         "config": cfg_mgr.public_dump(),
         "presets": PROVIDER_PRESETS,
+        "combo_presets": COMBO_PRESETS,
         "game_profiles": GAME_PROFILES,
         "game_quick_phrases": GAME_QUICK_PHRASES,
         "tts_voices": TTS_VOICES,
         "tts_voices_ru": TTS_VOICES_RU,
         "deepseek_tts_voices": DEEPSEEK_TTS_VOICES,
+        "doubao_tts_voices": DOUBAO_TTS_VOICES,
+        "doubao_tts_voices_v3": DOUBAO_TTS_VOICES_V3,
+        "doubao_tts_voices_v2": DOUBAO_TTS_VOICES_V2,
+        "doubao_tts_resources": DOUBAO_TTS_RESOURCES,
         "logs": app_logger.list_entries(),
         "status": _current_status(),
         "monitors": monitors,
@@ -289,6 +312,9 @@ async def list_devices() -> dict[str, Any]:
 @app.put("/api/config")
 async def update_config(patch: dict[str, Any]) -> dict[str, Any]:
     try:
+        for name, value in patch.get('hotkeys', {}).items():
+            if name != 'enabled':
+                validate_hotkey_spec(value)
         await asyncio.to_thread(cfg_mgr.update, patch)
         if "hotkeys" in patch:
             await asyncio.to_thread(hotkey_service.start)
@@ -299,16 +325,65 @@ async def update_config(patch: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _resolve_provider_req_inputs(req: TestApiReq | None) -> tuple[str | None, str | None, str | None]:
+    req = req or TestApiReq()
+    use_url, raw_key = cfg_mgr.probe_target(req.capability, req.provider, base_url=req.base_url, api_key=req.api_key)
+    meta = PROVIDER_PRESETS.get((req.provider or '').strip(), {})
+    use_model = req.model or meta.get(f'{req.capability}_model')
+    return use_url, raw_key, use_model
+
+
 @app.post("/api/test-api")
 async def test_api(req: TestApiReq | None = None) -> dict[str, Any]:
+    try:
+        use_url, raw_key, use_model = _resolve_provider_req_inputs(req)
+        cap = req.capability if req else "llm"
+        if cap == "llm":
+            return await llm_client.test_connection(
+                base_url=use_url,
+                api_key=raw_key,
+                model=use_model,
+            )
+        return await llm_client.test_connection(
+            base_url=use_url,
+            api_key=raw_key,
+            model=use_model,
+            capability=cap,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/test-stt")
+async def test_stt(req: TestSttReq | None = None) -> dict[str, Any]:
     try:
         raw_key = req.api_key if req else None
         if raw_key and is_masked_secret(raw_key):
             raw_key = None
-        return await llm_client.test_connection(
+        return await stt_client.test_connection(
+            provider=req.provider if req else None,
             base_url=req.base_url if req else None,
             api_key=raw_key,
+            app_id=req.app_id if req else None,
+            auth_mode=req.auth_mode if req else None,
+            stt_mode=req.stt_mode if req else None,
             model=req.model if req else None,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/provider-models")
+async def list_provider_models(req: TestApiReq | None = None) -> dict[str, Any]:
+    try:
+        # 豆包模型来自内置列表，不需要访问网络或读取密钥。
+        if req and req.provider == 'doubao_speech':
+            return await llm_client.list_models(provider=req.provider)
+        use_url, raw_key, _ = _resolve_provider_req_inputs(req)
+        return await llm_client.list_models(
+            provider=req.provider if req else None,
+            base_url=use_url,
+            api_key=raw_key,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -390,7 +465,7 @@ class VoiceStartReq(BaseModel):
 async def voice_out_start(req: VoiceStartReq | None = None) -> dict[str, Any]:
     try:
         ch = req.channel_override if req else None
-        return await asyncio.to_thread(voice_out_service.start_recording, ch)
+        return await voice_out_service.start_recording_ptt(ch)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -398,7 +473,7 @@ async def voice_out_start(req: VoiceStartReq | None = None) -> dict[str, Any]:
 @app.post("/api/voice-out/stop")
 async def voice_out_stop() -> dict[str, Any]:
     try:
-        return await voice_out_service.stop_and_broadcast()
+        return await voice_out_service.stop_recording_ptt()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -557,7 +632,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
 
 # Serve built React frontend in single-process production mode
-FRONTEND_DIST: Path = ROOT_DIR / "frontend" / "dist"
+FRONTEND_DIST: Path = BUNDLE_DIR / "frontend" / "dist"
 _FRONTEND_DIST_RESOLVED: Path = FRONTEND_DIST.resolve()
 _INDEX_HTML_CACHE: tuple[str, int, str] | None = None
 

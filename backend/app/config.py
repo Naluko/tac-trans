@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 from datetime import datetime
@@ -20,8 +21,18 @@ from app.security import (
     mask_secret,
 )
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
-DATA_DIR = ROOT_DIR / "data"
+
+def _resolve_runtime_dirs() -> tuple[Path, Path, Path]:
+    """Resolve (root_dir, bundle_dir, data_dir) for source dev vs PyInstaller frozen bundle."""
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        bundle_dir = Path(getattr(sys, "_MEIPASS", exe_dir)).resolve()
+        return exe_dir, bundle_dir, exe_dir / "data"
+    root_dir = Path(__file__).resolve().parents[2]
+    return root_dir, root_dir, root_dir / "data"
+
+
+ROOT_DIR, BUNDLE_DIR, DATA_DIR = _resolve_runtime_dirs()
 CONFIG_PATH = DATA_DIR / "config.json"
 
 _LOCAL_HTTP_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -55,59 +66,254 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
         "name": "DeepSeek (高性价比一站式)",
         "badge": "识图/语音/翻译全通",
-        "description": "一个 Key 通吃全部四大功能！deepseek-flash 负责看图 OCR 与地道翻译（晚间/周末5折），官方 /tools/asr 听懂中英语音",
+        "description": "一个 Key 通吃全部四大功能！deepseek-flash 负责看图 OCR 与地道翻译（空闲时段 5 折），官方 /tools/asr 与 /tools/tts 稳定直连",
         "base_url": "https://api.deepseek.com/v1",
         "llm_model": "deepseek-flash",
         "vlm_model": "deepseek-flash",
         "stt_mode": "deepseek_asr",
         "stt_model": "deepseek-asr",
+        "recommended_llm": ["deepseek-flash", "deepseek-pro"],
+        "recommended_vlm": ["deepseek-flash"],
+        "recommended_stt": [
+            {"model": "deepseek-asr", "mode": "deepseek_asr", "note": "官方 /tools/asr（中英极稳 · ¥0.39/h）"},
+        ],
         "docs_url": "https://platform.deepseek.com/",
-    },
-    "dashscope": {
-        "name": "阿里云百炼 (DashScope)",
-        "badge": "全能一站式",
-        "description": "国内直连极快，一个 Key 通吃 qwen-vl-flash 低价识图、qwen-turbo 翻译与 qwen-omni-turbo 语音听译",
-        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "llm_model": "qwen-turbo-latest",
-        "vlm_model": "qwen-vl-flash",
-        "stt_mode": "chat_audio",
-        "stt_model": "qwen-omni-turbo",
-        "docs_url": "https://bailian.console.aliyun.com/",
     },
     "siliconflow": {
         "name": "硅基流动 (SiliconFlow)",
-        "badge": "语音极速省钱",
-        "description": "内置 SenseVoiceSmall 超快高性价比语音识别 + Qwen 视觉与文本模型",
+        "badge": "免费语音/文本强推",
+        "description": "内置免费 FunAudioLLM/SenseVoiceSmall 多语种语音识别（英/俄极强）与 Qwen2.5-7B-Instruct 免费文本模型",
         "base_url": "https://api.siliconflow.cn/v1",
         "llm_model": "Qwen/Qwen2.5-7B-Instruct",
         "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct",
         "stt_mode": "transcriptions",
         "stt_model": "FunAudioLLM/SenseVoiceSmall",
+        "recommended_llm": ["Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-14B-Instruct", "deepseek-ai/DeepSeek-V3"],
+        "recommended_vlm": ["Qwen/Qwen2.5-VL-7B-Instruct", "Qwen/Qwen2-VL-72B-Instruct"],
+        "recommended_stt": [
+            {"model": "FunAudioLLM/SenseVoiceSmall", "mode": "transcriptions", "note": "免费多语种 ASR（英/俄强烈推荐）"},
+            {"model": "TeleAI/TeleSpeechASR", "mode": "transcriptions", "note": "中文方言与口音增强"},
+        ],
         "docs_url": "https://cloud.siliconflow.cn/",
+    },
+    "dashscope": {
+        "name": "阿里云百炼 (DashScope)",
+        "badge": "全模态听译天花板",
+        "description": "国内直连极快，qwen-flash 极致低价，qwen-omni-turbo 支持直接听原始音频一步输出中文（抗枪声/重口音最强）",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "llm_model": "qwen-flash",
+        "vlm_model": "qwen-vl-flash",
+        "stt_mode": "chat_audio",
+        "stt_model": "qwen-omni-turbo",
+        "recommended_llm": ["qwen-flash", "qwen-turbo-latest", "qwen-plus"],
+        "recommended_vlm": ["qwen-vl-flash", "qwen-vl-plus"],
+        "recommended_stt": [
+            {"model": "qwen-omni-turbo", "mode": "chat_audio", "note": "全模态一步听译（抗噪/重口音/英俄混说最强）"},
+        ],
+        "docs_url": "https://bailian.console.aliyun.com/",
     },
     "volcengine": {
         "name": "火山方舟 (豆包 Ark)",
-        "badge": "字节低延迟",
-        "description": "国内极速响应，适合识图与文本翻译（语音识别可混搭硅基流动或百炼）",
+        "badge": "字节文本/视觉",
+        "description": "国内极速响应，专注文本翻译与视觉识图（豆包语音 ASR/TTS 请使用下方独立的「火山豆包语音 (OpenSpeech)」）",
         "base_url": "https://ark.cn-beijing.volces.com/api/v3",
         "llm_model": "doubao-1-5-lite-32k-250115",
         "vlm_model": "doubao-1-5-vision-lite-250115",
         "stt_mode": "transcriptions",
-        "stt_model": "FunAudioLLM/SenseVoiceSmall",
+        "stt_model": "",
+        "supports_llm": True,
+        "supports_vlm": True,
+        "supports_stt": False,
+        "recommended_llm": ["doubao-1-5-lite-32k-250115", "doubao-1-5-pro-32k-250115"],
+        "recommended_vlm": ["doubao-1-5-vision-lite-250115"],
+        "recommended_stt": [],
         "docs_url": "https://console.volcengine.com/ark",
+    },
+    "doubao_speech": {
+        "name": "火山豆包语音 (OpenSpeech)",
+        "badge": "豆包 ASR / TTS 专用",
+        "description": "火山引擎「豆包语音」独立控制台（非火山方舟）：默认填新版 API Key（可选切换旧版 App ID + Access Token），驱动豆包流式语音识别 2.0（一句话识别）与豆包 TTS 3.0/2.0",
+        "base_url": "https://openspeech.bytedance.com",
+        "llm_model": "",
+        "vlm_model": "",
+        "stt_mode": "doubao_asr",
+        "stt_model": "volc.seedasr.sauc.duration",
+        "requires_app_id": True,
+        "supports_llm": False,
+        "supports_vlm": False,
+        "supports_stt": True,
+        "supports_tts": True,
+        "recommended_llm": [],
+        "recommended_vlm": [],
+        "recommended_stt": [
+            {"model": "volc.seedasr.sauc.duration", "mode": "doubao_asr", "note": "豆包流式语音识别 2.0 一句话识别（小时版 · 推荐）"},
+            {"model": "volc.seedasr.sauc.concurrent", "mode": "doubao_asr", "note": "豆包流式语音识别 2.0 一句话识别（并发版）"},
+            {"model": "volc.bigasr.sauc.duration", "mode": "doubao_asr", "note": "豆包流式语音识别 1.0 一句话识别（小时版）"},
+            {"model": "volc.bigasr.sauc.concurrent", "mode": "doubao_asr", "note": "豆包流式语音识别 1.0 一句话识别（并发版）"},
+        ],
+        "docs_url": "https://console.volcengine.com/speech/app",
+    },
+    "minimax": {
+        "name": "MiniMax (海螺开放平台)",
+        "badge": "长文本/多语种对话",
+        "description": "国内直连 api.minimaxi.com/v1，适合高速文本翻译；海外账号可在 Key 管理页改 Base URL 为 api.minimax.io/v1",
+        "base_url": "https://api.minimaxi.com/v1",
+        "llm_model": "MiniMax-Text-01",
+        "vlm_model": "MiniMax-Text-01",
+        "stt_mode": "transcriptions",
+        "stt_model": "whisper-1",
+        "recommended_llm": ["MiniMax-Text-01", "abab6.5s-chat"],
+        "recommended_vlm": ["MiniMax-Text-01"],
+        "recommended_stt": [],
+        "docs_url": "https://platform.minimaxi.com/",
+    },
+    "zhipu": {
+        "name": "智谱 BigModel (GLM)",
+        "badge": "免费 Flash/视觉",
+        "description": "提供免费 glm-4.7-flash / glm-4-flash 文本模型与免费 glm-4.6v-flash / glm-4v-flash 视觉看图模型，以及 glm-asr 语音识别，适合零成本识图/翻译",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "llm_model": "glm-4.7-flash",
+        "vlm_model": "glm-4.6v-flash",
+        "stt_mode": "transcriptions",
+        "stt_model": "glm-asr",
+        "recommended_llm": ["glm-4.7-flash", "glm-4-flash-250414", "glm-4-air-250414"],
+        "recommended_vlm": ["glm-4.6v-flash", "glm-4v-flash", "glm-4v-plus"],
+        "model_notes": {
+            "glm-4.7-flash": "免费",
+            "glm-4-flash-250414": "免费",
+            "glm-4.6v-flash": "免费",
+            "glm-4v-flash": "免费",
+        },
+        "recommended_stt": [
+            {"model": "glm-asr", "mode": "transcriptions", "note": "智谱官方语音识别"},
+        ],
+        "docs_url": "https://open.bigmodel.cn/",
+    },
+    "gemini": {
+        "name": "Google Gemini (OpenAI 兼容)",
+        "badge": "多模态直译强",
+        "description": "原生支持 OpenAI 兼容文本、视觉与音频对话（chat_audio），中英俄混杂和画面理解极强（需网络可达 Google API）",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "llm_model": "gemini-2.5-flash",
+        "vlm_model": "gemini-2.5-flash",
+        "stt_mode": "chat_audio",
+        "stt_model": "gemini-2.5-flash",
+        "recommended_llm": ["gemini-2.5-flash", "gemini-2.0-flash"],
+        "recommended_vlm": ["gemini-2.5-flash", "gemini-2.0-flash"],
+        "recommended_stt": [
+            {"model": "gemini-2.5-flash", "mode": "chat_audio", "note": "Gemini 原生多模态音频一步听译"},
+        ],
+        "docs_url": "https://aistudio.google.com/",
     },
     "custom": {
         "name": "自定义 OpenAI 兼容接口",
         "badge": "灵活中转",
-        "description": "兼容 OpenAI 官方、OneAPI / NewAPI 等任意兼容中转站",
+        "description": "兼容 OpenAI 官方及各类 OpenAI 格式中转接口（内置 gpt-4o-mini / gpt-4.1-mini / whisper-1 等常用模型）",
         "base_url": "https://api.openai.com/v1",
         "llm_model": "gpt-4o-mini",
         "vlm_model": "gpt-4o-mini",
         "stt_mode": "transcriptions",
         "stt_model": "whisper-1",
+        "recommended_llm": ["gpt-4o-mini", "gpt-4.1-mini"],
+        "recommended_vlm": ["gpt-4o-mini"],
+        "recommended_stt": [
+            {"model": "whisper-1", "mode": "transcriptions", "note": "标准 Whisper /audio/transcriptions"},
+            {"model": "gpt-4o-mini-transcribe", "mode": "transcriptions", "note": "OpenAI 新一代转写"},
+        ],
         "docs_url": "",
     },
 }
+
+
+def infer_stt_mode(
+    provider_id: str,
+    model: str = "",
+    base_url: str = "",
+    fallback_mode: str = "",
+) -> Literal["deepseek_asr", "doubao_asr", "chat_audio", "transcriptions"]:
+    """Infer exact ASR protocol mode from provider ID, model name, and base URL."""
+    pid = (provider_id or "").strip()
+    low_model = (model or "").strip().lower()
+    if pid == "doubao_speech":
+        return "doubao_asr"
+    if pid == "deepseek" or is_deepseek_base_url(base_url):
+        return "deepseek_asr"
+    for item in PROVIDER_PRESETS.get(pid, {}).get("recommended_stt") or []:
+        if isinstance(item, dict) and str(item.get("model") or "").strip().lower() == low_model:
+            mode = str(item.get("mode") or "").strip()
+            if mode in ("deepseek_asr", "doubao_asr", "chat_audio", "transcriptions"):
+                return mode  # type: ignore[return-value]
+    if any(k in low_model for k in ("omni", "gemini-", "gpt-4o-audio")):
+        return "chat_audio"
+    if pid in ("dashscope", "gemini"):
+        return "chat_audio"
+    if pid == "custom" and fallback_mode in ("chat_audio", "transcriptions"):
+        return fallback_mode  # type: ignore[return-value]
+    return "transcriptions"
+
+
+COMBO_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "best_value",
+        "name": "性价比最高（黄金混搭推荐）",
+        "badge": "¥0.10–0.25/小时",
+        "description": "DeepSeek 负责地道翻译与稳定 TTS + 硅基流动免费 SenseVoiceSmall 识别英/俄队友语音，兼顾低价与高精度",
+        "llm_provider": "deepseek",
+        "llm_model": "deepseek-flash",
+        "vlm_provider": "deepseek",
+        "vlm_model": "deepseek-flash",
+        "stt_provider": "siliconflow",
+        "stt_mode": "transcriptions",
+        "stt_model": "FunAudioLLM/SenseVoiceSmall",
+        "tts_engine": "deepseek_tts",
+        "ocr_engine": "local_ocr",
+    },
+    {
+        "id": "free_budget",
+        "name": "花费最少（零成本白嫖档）",
+        "badge": "≈ ¥0 / 小时",
+        "description": "智谱免费 glm-4.7-flash 文本 + 智谱免费 glm-4.6v-flash 视觉 + 硅基流动免费 SenseVoiceSmall 语音 + 本地 RapidOCR + 免费 Edge-TTS",
+        "llm_provider": "zhipu",
+        "llm_model": "glm-4.7-flash",
+        "vlm_provider": "zhipu",
+        "vlm_model": "glm-4.6v-flash",
+        "stt_provider": "siliconflow",
+        "stt_mode": "transcriptions",
+        "stt_model": "FunAudioLLM/SenseVoiceSmall",
+        "tts_engine": "edge_tts",
+        "ocr_engine": "local_ocr",
+    },
+    {
+        "id": "all_in_deepseek",
+        "name": "省心一站式（单 Key 不折腾）",
+        "badge": "¥0.20–0.45/小时",
+        "description": "只需填一个 DeepSeek Key 跑通全部 4 项功能，国内直连低延迟，空闲时段 5 折",
+        "llm_provider": "deepseek",
+        "llm_model": "deepseek-flash",
+        "vlm_provider": "deepseek",
+        "vlm_model": "deepseek-flash",
+        "stt_provider": "deepseek",
+        "stt_mode": "deepseek_asr",
+        "stt_model": "deepseek-asr",
+        "tts_engine": "deepseek_tts",
+        "ocr_engine": "local_ocr",
+    },
+    {
+        "id": "best_quality",
+        "name": "性能最好（强抗噪 / 重口音顶配）",
+        "badge": "¥0.60–1.30/小时",
+        "description": "DeepSeek 文本与稳定 TTS + 阿里云百炼 qwen-omni-turbo 全模态一步听译 + qwen-vl-flash 极速看图",
+        "llm_provider": "deepseek",
+        "llm_model": "deepseek-flash",
+        "vlm_provider": "dashscope",
+        "vlm_model": "qwen-vl-flash",
+        "stt_provider": "dashscope",
+        "stt_mode": "chat_audio",
+        "stt_model": "qwen-omni-turbo",
+        "tts_engine": "deepseek_tts",
+        "ocr_engine": "local_ocr",
+    },
+]
 
 
 GAME_PROFILES: dict[str, dict[str, str]] = {
@@ -210,6 +416,33 @@ DEEPSEEK_TTS_VOICES: list[dict[str, str]] = [
     {"id": "stella", "name": "Stella (DeepSeek 女声 · 国内直连 100% 稳定一致)"},
 ]
 
+DOUBAO_TTS_RESOURCES: list[dict[str, str]] = [
+    {"id": "seed-tts-3.0", "name": "TTS 3.0 (doubao-seed-tts-3.0 · 推荐)"},
+    {"id": "seed-tts-2.0", "name": "TTS 2.0 (seed-tts-2.0)"},
+]
+
+DOUBAO_TTS_VOICES_V3: list[dict[str, str]] = [
+    {"id": "multi_male_jamie_v3_uranus_bigtts", "name": "Jamie 3.0 (英语美式男声 · TTS 3.0 推荐)"},
+    {"id": "multi_female_sarah_v3_uranus_bigtts", "name": "Sarah 3.0 (英语美式女声 · TTS 3.0 推荐)"},
+    {"id": "multi_female_jenny_v3_uranus_bigtts", "name": "Jenny 3.0 (英语女声 · TTS 3.0)"},
+    {"id": "multi_male_m191_v3_uranus_bigtts", "name": "云舟 3.0 (多语种男声 · 支持中/英/俄)"},
+    {"id": "multi_male_taocheng_v3_uranus_bigtts", "name": "小天 3.0 (多语种男声 · 支持中/英/俄)"},
+    {"id": "multi_female_tuanzi_v3_uranus_bigtts", "name": "团子 3.0 (多语种女声 · 支持中/英/俄)"},
+    {"id": "multi_male_yangguangqingnian_v3_uranus_bigtts", "name": "阳光青年 3.0 (多语种男声 · 支持中/英/俄)"},
+]
+
+DOUBAO_TTS_VOICES_V2: list[dict[str, str]] = [
+    {"id": "en_male_tim_uranus_bigtts", "name": "Tim 2.0 (EN 男声 · seed-tts-2.0 推荐)"},
+    {"id": "en_female_dacey_uranus_bigtts", "name": "Dacey 2.0 (EN 女声 · seed-tts-2.0 推荐)"},
+    {"id": "en_female_stokie_uranus_bigtts", "name": "Stokie 2.0 (EN 女声 · seed-tts-2.0)"},
+    {"id": "zh_male_m191_uranus_bigtts", "name": "云舟 2.0 (多语种男声 · seed-tts-2.0)"},
+    {"id": "zh_male_taocheng_uranus_bigtts", "name": "小天 2.0 (多语种男声 · seed-tts-2.0)"},
+    {"id": "zh_female_vv_uranus_bigtts", "name": "Vivi 2.0 (多语种女声 · seed-tts-2.0)"},
+    {"id": "zh_female_xiaohe_uranus_bigtts", "name": "小何 2.0 (多语种女声 · seed-tts-2.0)"},
+]
+
+DOUBAO_TTS_VOICES: list[dict[str, str]] = DOUBAO_TTS_VOICES_V2
+
 
 class QuickPhrase(BaseModel):
     id: str
@@ -282,12 +515,36 @@ class ScreenRegion(BaseModel):
     height: int = Field(ge=1, le=16384)
 
 
+class ProviderCredential(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    app_id: str = ""
+    auth_mode: Literal["api_key", "legacy_app"] = "api_key"
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_provider_base_url(cls, val: str) -> str:
+        return validate_api_base_url(val)
+
+
+def _default_providers() -> dict[str, ProviderCredential]:
+    return {
+        pid: ProviderCredential(
+            base_url=str(meta.get("base_url", "")),
+            api_key="",
+            app_id="",
+            auth_mode="api_key",
+        )
+        for pid, meta in PROVIDER_PRESETS.items()
+    }
+
+
 class ModuleApiOverride(BaseModel):
     enabled: bool = False
     base_url: str = ""
     api_key: str = ""
     model: str = ""
-    stt_mode: Literal["", "deepseek_asr", "chat_audio", "transcriptions"] = ""
+    stt_mode: Literal["", "deepseek_asr", "doubao_asr", "chat_audio", "transcriptions"] = ""
 
     @field_validator("base_url")
     @classmethod
@@ -299,10 +556,14 @@ class ApiConfig(BaseModel):
     preset: str = "deepseek"
     base_url: str = "https://api.deepseek.com/v1"
     api_key: str = ""
+    llm_provider: str = ""
+    vlm_provider: str = ""
+    stt_provider: str = ""
     llm_model: str = "deepseek-flash"
     vlm_model: str = "deepseek-flash"
-    stt_mode: Literal["deepseek_asr", "chat_audio", "transcriptions"] = "deepseek_asr"
+    stt_mode: Literal["deepseek_asr", "doubao_asr", "chat_audio", "transcriptions"] = "deepseek_asr"
     stt_model: str = "deepseek-asr"
+    providers: dict[str, ProviderCredential] = Field(default_factory=_default_providers)
     vlm_override: ModuleApiOverride = Field(default_factory=ModuleApiOverride)
     stt_override: ModuleApiOverride = Field(default_factory=ModuleApiOverride)
     llm_override: ModuleApiOverride = Field(default_factory=ModuleApiOverride)
@@ -311,6 +572,17 @@ class ApiConfig(BaseModel):
     @classmethod
     def _validate_base_url(cls, val: str) -> str:
         return validate_api_base_url(val)
+
+    @field_validator("providers")
+    @classmethod
+    def _ensure_all_preset_providers(cls, val: dict[str, ProviderCredential]) -> dict[str, ProviderCredential]:
+        out = dict(val or {})
+        for pid, meta in PROVIDER_PRESETS.items():
+            if pid not in out:
+                out[pid] = ProviderCredential(base_url=str(meta.get("base_url", "")), api_key="")
+            elif not out[pid].base_url:
+                out[pid].base_url = str(meta.get("base_url", ""))
+        return out
 
 
 class ScreenOcrConfig(BaseModel):
@@ -342,9 +614,36 @@ class VoiceOutConfig(BaseModel):
     monitor_device_index: int | None = None
     monitor_device_name: str = ""
     enable_local_monitor: bool = True
-    tts_engine: Literal["deepseek_tts", "edge_tts"] = "deepseek_tts"
+    tts_engine: Literal["deepseek_tts", "doubao_tts", "edge_tts"] = "deepseek_tts"
     deepseek_tts_voice: Literal["tide", "stella"] = "tide"
+    doubao_tts_auth_mode: Literal["api_key", "legacy_app"] = "api_key"
+    doubao_tts_app_id: str = ""
+    doubao_tts_access_key: str = ""
+    doubao_tts_resource_id: Literal["seed-tts-3.0", "seed-tts-2.0"] = "seed-tts-2.0"
+    doubao_tts_voice: str = "en_male_tim_uranus_bigtts"
+    doubao_tts_voice_ru: str = "zh_male_m191_uranus_bigtts"
+    doubao_tts_language: Literal["auto", "en", "ru", "zh-cn"] = "auto"
+    doubao_tts_similarity: Literal["natural", "high_fidelity"] = "high_fidelity"
+    doubao_tts_speech_rate: int = Field(default=0, ge=-50, le=100)
+    doubao_tts_loudness_rate: int = Field(default=0, ge=-50, le=100)
+    doubao_tts_pitch: int = Field(default=0, ge=-12, le=12)
     tts_voice: str = "en-US-AndrewNeural"
+
+    @field_validator("doubao_tts_resource_id", mode="before")
+    @classmethod
+    def _normalize_doubao_tts_resource_id(cls, val: Any) -> str:
+        s = str(val or "").strip()
+        if s in ("seed-tts-3.0", "seed-tts-2.0"):
+            return s
+        return "seed-tts-2.0"
+
+    @field_validator("doubao_tts_language", mode="before")
+    @classmethod
+    def _normalize_doubao_tts_language(cls, val: Any) -> str:
+        s = str(val or "").strip()
+        if s in ("auto", "en", "ru", "zh-cn"):
+            return s
+        return "auto"
     tts_voice_ru: str = "ru-RU-DmitryNeural"
     tts_rate: str = "+15%"
     tts_pitch: str = "+0Hz"
@@ -389,51 +688,68 @@ class ConfigManager:
     def _decrypt_raw_keys(self, raw: dict[str, Any]) -> bool:
         """Decrypt DPAPI API keys in-place; returns True if any plaintext key needs encryption migration."""
         needs_migration = False
-        api_sec = raw.get("api")
-        if not isinstance(api_sec, dict):
-            return False
 
-        def _handle(container: dict[str, Any], slot: str) -> None:
+        def _handle(container: dict[str, Any], slot: str, field: str = "api_key") -> None:
             nonlocal needs_migration
-            val = container.get("api_key")
+            val = container.get(field)
             if isinstance(val, str) and val.strip():
                 if not is_encrypted(val):
                     needs_migration = True
                 plain, ok = decrypt_secret_checked(val)
                 if not ok:
                     self._preserved_ciphertexts[slot] = val
-                    container["api_key"] = ""
+                    container[field] = ""
                     self.load_warnings.append(
                         f"配置项 [{slot}] 的 API Key 密文解密失败（可能更换了 Windows 用户或重装系统），"
-                        "已保留原密文未覆盖，请在「设置 → 国内大模型 API」中重新填写。"
+                        "已保留原密文未覆盖，请在「设置 → 模型设置」中重新填写。"
                     )
                 else:
                     self._preserved_ciphertexts.pop(slot, None)
-                    container["api_key"] = plain
+                    container[field] = plain
 
-        _handle(api_sec, "api")
-        for ov_name in ("vlm_override", "stt_override", "llm_override"):
-            ov = api_sec.get(ov_name)
-            if isinstance(ov, dict):
-                _handle(ov, ov_name)
-        return needs_migration
-
-    def _encrypt_dump_keys(self, data: dict[str, Any]) -> dict[str, Any]:
-        api_sec = data.get("api")
+        api_sec = raw.get("api")
         if isinstance(api_sec, dict):
-            def _handle(container: dict[str, Any], slot: str) -> None:
-                val = container.get("api_key")
-                if isinstance(val, str) and val.strip():
-                    container["api_key"] = encrypt_secret(val)
-                    self._preserved_ciphertexts.pop(slot, None)
-                elif slot in self._preserved_ciphertexts:
-                    container["api_key"] = self._preserved_ciphertexts[slot]
-
             _handle(api_sec, "api")
+            providers = api_sec.get("providers")
+            if isinstance(providers, dict):
+                for pid, cred in providers.items():
+                    if isinstance(cred, dict):
+                        _handle(cred, f"provider:{pid}")
             for ov_name in ("vlm_override", "stt_override", "llm_override"):
                 ov = api_sec.get(ov_name)
                 if isinstance(ov, dict):
                     _handle(ov, ov_name)
+
+        vo_sec = raw.get("voice_out")
+        if isinstance(vo_sec, dict):
+            _handle(vo_sec, "voice_out:doubao_tts", "doubao_tts_access_key")
+        return needs_migration
+
+    def _encrypt_dump_keys(self, data: dict[str, Any]) -> dict[str, Any]:
+        def _handle(container: dict[str, Any], slot: str, field: str = "api_key") -> None:
+            val = container.get(field)
+            if isinstance(val, str) and val.strip():
+                container[field] = encrypt_secret(val)
+                self._preserved_ciphertexts.pop(slot, None)
+            elif slot in self._preserved_ciphertexts:
+                container[field] = self._preserved_ciphertexts[slot]
+
+        api_sec = data.get("api")
+        if isinstance(api_sec, dict):
+            _handle(api_sec, "api")
+            providers = api_sec.get("providers")
+            if isinstance(providers, dict):
+                for pid, cred in providers.items():
+                    if isinstance(cred, dict):
+                        _handle(cred, f"provider:{pid}")
+            for ov_name in ("vlm_override", "stt_override", "llm_override"):
+                ov = api_sec.get(ov_name)
+                if isinstance(ov, dict):
+                    _handle(ov, ov_name)
+
+        vo_sec = data.get("voice_out")
+        if isinstance(vo_sec, dict):
+            _handle(vo_sec, "voice_out:doubao_tts", "doubao_tts_access_key")
         return data
 
     def _backup_corrupted_file(self, exc: Exception) -> None:
@@ -449,6 +765,41 @@ class ConfigManager:
                 f"配置文件 {self.path.name} 解析失败（{exc}），且备份失败（{bk_exc}），已恢复默认配置。"
             )
 
+    def _migrate_legacy_api_into_providers(self, cfg: AppConfig) -> bool:
+        """Populate per-provider vault & module routes seamlessly when upgrading from legacy config."""
+        changed = False
+        pid = cfg.api.preset if cfg.api.preset in PROVIDER_PRESETS else "custom"
+        cred = cfg.api.providers.get(pid)
+        if cfg.api.api_key.strip() and cred is not None and not cred.api_key.strip():
+            cred.api_key = cfg.api.api_key
+            if cfg.api.base_url.strip():
+                cred.base_url = cfg.api.base_url
+            changed = True
+        if not cfg.api.llm_provider:
+            cfg.api.llm_provider = pid
+            changed = True
+        if not cfg.api.vlm_provider:
+            cfg.api.vlm_provider = pid
+            changed = True
+        if not cfg.api.stt_provider:
+            cfg.api.stt_provider = pid
+            changed = True
+        ds_cred = cfg.api.providers.get("doubao_speech")
+        if ds_cred is not None:
+            if cfg.voice_out.doubao_tts_access_key.strip() and not ds_cred.api_key.strip():
+                ds_cred.api_key = cfg.voice_out.doubao_tts_access_key.strip()
+                changed = True
+            elif ds_cred.api_key.strip() and not cfg.voice_out.doubao_tts_access_key.strip():
+                cfg.voice_out.doubao_tts_access_key = ds_cred.api_key.strip()
+                changed = True
+            if cfg.voice_out.doubao_tts_app_id.strip() and not ds_cred.app_id.strip():
+                ds_cred.app_id = cfg.voice_out.doubao_tts_app_id.strip()
+                changed = True
+            elif ds_cred.app_id.strip() and not cfg.voice_out.doubao_tts_app_id.strip():
+                cfg.voice_out.doubao_tts_app_id = ds_cred.app_id.strip()
+                changed = True
+        return changed
+
     def _load(self) -> AppConfig:
         with self._lock:
             if self.path.exists():
@@ -456,12 +807,15 @@ class ConfigManager:
                     raw = json.loads(self.path.read_text(encoding="utf-8"))
                     needs_migration = self._decrypt_raw_keys(raw)
                     cfg = AppConfig.model_validate(raw)
+                    if self._migrate_legacy_api_into_providers(cfg):
+                        needs_migration = True
                     if needs_migration:
                         self.save(cfg)
                     return cfg
                 except Exception as exc:
                     self._backup_corrupted_file(exc)
             cfg = AppConfig()
+            self._migrate_legacy_api_into_providers(cfg)
             self.save(cfg)
             return cfg
 
@@ -500,16 +854,25 @@ class ConfigManager:
         api_sec = data.get("api")
         if isinstance(api_sec, dict):
             api_sec["api_key"] = mask_secret(str(api_sec.get("api_key") or ""))
+            providers = api_sec.get("providers")
+            if isinstance(providers, dict):
+                for cred in providers.values():
+                    if isinstance(cred, dict):
+                        cred["api_key"] = mask_secret(str(cred.get("api_key") or ""))
             for ov_name in ("vlm_override", "stt_override", "llm_override"):
                 ov = api_sec.get(ov_name)
                 if isinstance(ov, dict):
                     ov["api_key"] = mask_secret(str(ov.get("api_key") or ""))
+        vo_sec = data.get("voice_out")
+        if isinstance(vo_sec, dict):
+            vo_sec["doubao_tts_access_key"] = mask_secret(str(vo_sec.get("doubao_tts_access_key") or ""))
         return data
 
-    def _strip_masked_keys(self, patch: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-        """Remove masked API key placeholders from patch without side effects; returns (cleaned, cleared_slots)."""
+    def _strip_masked_keys(self, patch: dict[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:
+        """Remove masked API key placeholders from patch; returns (cleaned, cleared_slots, cleared_providers)."""
         cleaned = copy.deepcopy(patch)
         cleared_slots: list[str] = []
+        cleared_providers: list[str] = []
         api_sec = cleaned.get("api")
         if isinstance(api_sec, dict):
             if "api_key" in api_sec:
@@ -518,6 +881,16 @@ class ConfigManager:
                     del api_sec["api_key"]
                 elif isinstance(val, str) and not val.strip():
                     cleared_slots.append("api")
+            providers = api_sec.get("providers")
+            if isinstance(providers, dict):
+                for pid, cred in providers.items():
+                    if isinstance(cred, dict) and "api_key" in cred:
+                        val = cred["api_key"]
+                        if isinstance(val, str) and is_masked_secret(val):
+                            del cred["api_key"]
+                        elif isinstance(val, str) and not val.strip():
+                            cleared_slots.append(f"provider:{pid}")
+                            cleared_providers.append(pid)
             for ov_name in ("vlm_override", "stt_override", "llm_override"):
                 ov = api_sec.get(ov_name)
                 if isinstance(ov, dict) and "api_key" in ov:
@@ -526,13 +899,81 @@ class ConfigManager:
                         del ov["api_key"]
                     elif isinstance(val, str) and not val.strip():
                         cleared_slots.append(ov_name)
-        return cleaned, cleared_slots
+        vo_sec = cleaned.get("voice_out")
+        if isinstance(vo_sec, dict) and "doubao_tts_access_key" in vo_sec:
+            val = vo_sec["doubao_tts_access_key"]
+            if isinstance(val, str) and is_masked_secret(val):
+                del vo_sec["doubao_tts_access_key"]
+            elif isinstance(val, str) and not val.strip():
+                cleared_slots.append("voice_out:doubao_tts")
+        return cleaned, cleared_slots, cleared_providers
 
     def update(self, patch: dict[str, Any]) -> AppConfig:
         with self._lock:
+            prev_preset = self.config.api.preset
             merged = self.config.model_dump()
-            cleaned, cleared_slots = self._strip_masked_keys(patch)
+            cleaned, cleared_slots, cleared_providers = self._strip_masked_keys(patch)
             _deep_merge(merged, cleaned)
+            # Keep top-level legacy api_key & active provider vault strictly synchronized
+            api_patch = cleaned.get("api")
+            if isinstance(api_patch, dict):
+                api_merged = merged.setdefault("api", {})
+                active_preset = str(api_merged.get("preset") or "deepseek")
+                providers_merged = api_merged.setdefault("providers", {})
+                active_cred = providers_merged.get(active_preset)
+                if not isinstance(active_cred, dict):
+                    default_url = str(PROVIDER_PRESETS.get(active_preset, {}).get("base_url", ""))
+                    active_cred = {"base_url": default_url, "api_key": ""}
+                    providers_merged[active_preset] = active_cred
+
+                prov_patch = api_patch.get("providers")
+                active_prov_patched_key = (
+                    isinstance(prov_patch, dict)
+                    and isinstance(prov_patch.get(active_preset), dict)
+                    and "api_key" in prov_patch[active_preset]
+                )
+                if "api_key" in api_patch and not active_prov_patched_key:
+                    # Caller explicitly updated or cleared legacy top-level api_key -> sync into active provider
+                    active_cred["api_key"] = str(api_patch["api_key"] or "")
+                else:
+                    # Preset switched, vault edited, or masked top-level api_key stripped -> mirror active provider's key
+                    api_merged["api_key"] = str(active_cred.get("api_key") or "")
+
+                if active_preset != prev_preset and "base_url" not in api_patch:
+                    default_url = str(PROVIDER_PRESETS.get(active_preset, {}).get("base_url", ""))
+                    api_merged["base_url"] = str(active_cred.get("base_url") or default_url)
+
+                if active_preset in cleared_providers and not active_cred.get("api_key"):
+                    api_merged["api_key"] = ""
+                    cleared_slots.append("api")
+
+            # Synchronize Doubao Speech credentials seamlessly between api.providers['doubao_speech'] & voice_out
+            vo_patch = cleaned.get("voice_out")
+            prov_patch_all = api_patch.get("providers") if isinstance(api_patch, dict) else None
+            ds_prov_patch = prov_patch_all.get("doubao_speech") if isinstance(prov_patch_all, dict) else None
+            ds_cred_merged = merged.setdefault("api", {}).setdefault("providers", {}).setdefault(
+                "doubao_speech",
+                {"base_url": str(PROVIDER_PRESETS["doubao_speech"]["base_url"]), "api_key": "", "app_id": ""},
+            )
+            vo_merged = merged.setdefault("voice_out", {})
+            if isinstance(ds_prov_patch, dict):
+                if "api_key" in ds_prov_patch and not (isinstance(vo_patch, dict) and "doubao_tts_access_key" in vo_patch):
+                    vo_merged["doubao_tts_access_key"] = str(ds_cred_merged.get("api_key") or "")
+                if "app_id" in ds_prov_patch and not (isinstance(vo_patch, dict) and "doubao_tts_app_id" in vo_patch):
+                    vo_merged["doubao_tts_app_id"] = str(ds_cred_merged.get("app_id") or "")
+                if "auth_mode" in ds_prov_patch and not (isinstance(vo_patch, dict) and "doubao_tts_auth_mode" in vo_patch):
+                    vo_merged["doubao_tts_auth_mode"] = str(ds_cred_merged.get("auth_mode") or "api_key")
+            if isinstance(vo_patch, dict):
+                if "doubao_tts_access_key" in vo_patch and not (isinstance(ds_prov_patch, dict) and "api_key" in ds_prov_patch):
+                    ds_cred_merged["api_key"] = str(vo_merged.get("doubao_tts_access_key") or "")
+                if "doubao_tts_app_id" in vo_patch and not (isinstance(ds_prov_patch, dict) and "app_id" in ds_prov_patch):
+                    ds_cred_merged["app_id"] = str(vo_merged.get("doubao_tts_app_id") or "")
+                if "doubao_tts_auth_mode" in vo_patch and not (isinstance(ds_prov_patch, dict) and "auth_mode" in ds_prov_patch):
+                    ds_cred_merged["auth_mode"] = str(vo_merged.get("doubao_tts_auth_mode") or "api_key")
+            if "voice_out:doubao_tts" in cleared_slots and "provider:doubao_speech" not in cleared_slots:
+                cleared_slots.append("provider:doubao_speech")
+            if "provider:doubao_speech" in cleared_slots and "voice_out:doubao_tts" not in cleared_slots:
+                cleared_slots.append("voice_out:doubao_tts")
             updated = AppConfig.model_validate(merged)
             for slot in cleared_slots:
                 self._preserved_ciphertexts.pop(slot, None)
@@ -566,44 +1007,85 @@ class ConfigManager:
                 }
             )
 
+    def _resolve_provider_conn(self, cfg: AppConfig, provider_id: str) -> tuple[str, str]:
+        pid = (provider_id or cfg.api.preset or "deepseek").strip()
+        cred = cfg.api.providers.get(pid)
+        preset_url = str(PROVIDER_PRESETS.get(pid, {}).get("base_url", ""))
+        url = (cred.base_url.strip() if cred and cred.base_url else "") or (
+            cfg.api.base_url.strip() if pid == cfg.api.preset else ""
+        ) or preset_url
+        key = (cred.api_key.strip() if cred and cred.api_key else "") or (
+            cfg.api.api_key.strip() if pid == cfg.api.preset else ""
+        )
+        return url.rstrip("/"), key
+
+    def probe_target(self, capability: str, provider: str | None = None, *,
+                     base_url: str | None = None, api_key: str | None = None) -> tuple[str, str]:
+        """测试请求只允许向已配置的目标地址复用该目标的密钥。"""
+        if (provider or '').strip():
+            saved_url, saved_key = self._resolve_provider_conn(self.config, provider.strip())
+        elif capability == 'doubao':
+            saved_url, _, saved_key, _ = self.resolve_doubao_speech()
+        else:
+            resolve = {'llm': self.resolve_llm, 'vlm': self.resolve_vlm, 'stt': self.resolve_stt}
+            saved_url, saved_key = resolve[capability]()[:2]
+        target = validate_api_base_url((base_url or '').strip() or saved_url).rstrip('/')
+        if not target:
+            raise ValueError('该厂商尚未配置 API 地址')
+        key = (api_key or '').strip()
+        if not key or is_masked_secret(key):
+            # 即使厂商名相同，草稿地址改变后也不能沿用原地址的凭证。
+            key = saved_key if target == saved_url.rstrip('/') else ''
+        if not key:
+            raise ValueError('该目标地址尚未配置 API Key，请先填写后再测试')
+        return target, key
+
+    @staticmethod
+    def _override_connection(base_url: str, base_key: str, override: ModuleApiOverride) -> tuple[str, str]:
+        """覆盖地址只有与原地址一致时才能继承凭证，否则交由请求层报告缺少密钥。"""
+        target = (override.base_url.strip() or base_url).rstrip('/')
+        key = override.api_key.strip()
+        if not key and target == base_url.rstrip('/'):
+            key = base_key
+        return target, key
+
     def resolve_llm(self) -> tuple[str, str, str]:
         with self._lock:
             cfg = self.config
         ov = cfg.api.llm_override
         if ov.enabled:
+            base_url, base_key = self._resolve_provider_conn(cfg, cfg.api.llm_provider)
+            base_url, base_key = self._override_connection(base_url, base_key, ov)
             return (
-                (ov.base_url or cfg.api.base_url).rstrip("/"),
-                ov.api_key or cfg.api.api_key,
+                base_url,
+                base_key,
                 ov.model or cfg.api.llm_model,
             )
-        return (
-            cfg.api.base_url.rstrip("/"),
-            cfg.api.api_key,
-            cfg.api.llm_model,
-        )
+        base_url, key = self._resolve_provider_conn(cfg, cfg.api.llm_provider)
+        return base_url, key, cfg.api.llm_model
 
     def resolve_vlm(self) -> tuple[str, str, str]:
         with self._lock:
             cfg = self.config
         ov = cfg.api.vlm_override
         if ov.enabled:
+            base_url, base_key = self._resolve_provider_conn(cfg, cfg.api.vlm_provider)
+            base_url, base_key = self._override_connection(base_url, base_key, ov)
             return (
-                (ov.base_url or cfg.api.base_url).rstrip("/"),
-                ov.api_key or cfg.api.api_key,
+                base_url,
+                base_key,
                 ov.model or cfg.api.vlm_model,
             )
-        return (
-            cfg.api.base_url.rstrip("/"),
-            cfg.api.api_key,
-            cfg.api.vlm_model,
-        )
+        base_url, key = self._resolve_provider_conn(cfg, cfg.api.vlm_provider)
+        return base_url, key, cfg.api.vlm_model
 
-    def resolve_stt(self) -> tuple[str, str, str, Literal["deepseek_asr", "chat_audio", "transcriptions"]]:
+    def resolve_stt(self) -> tuple[str, str, str, Literal["deepseek_asr", "doubao_asr", "chat_audio", "transcriptions"]]:
         with self._lock:
             cfg = self.config
         ov = cfg.api.stt_override
+        base_url, key = self._resolve_provider_conn(cfg, cfg.api.stt_provider)
         if ov.enabled:
-            resolved_url = (ov.base_url or cfg.api.base_url).rstrip("/")
+            resolved_url, resolved_key = self._override_connection(base_url, key, ov)
             if ov.stt_mode:
                 mode = ov.stt_mode
             elif cfg.api.stt_mode == "deepseek_asr" and not is_deepseek_base_url(resolved_url):
@@ -612,16 +1094,58 @@ class ConfigManager:
                 mode = cfg.api.stt_mode
             return (
                 resolved_url,
-                ov.api_key or cfg.api.api_key,
+                resolved_key,
                 ov.model or cfg.api.stt_model,
                 mode,
             )
-        return (
-            cfg.api.base_url.rstrip("/"),
-            cfg.api.api_key,
+        mode = infer_stt_mode(
+            cfg.api.stt_provider,
             cfg.api.stt_model,
+            base_url,
             cfg.api.stt_mode,
         )
+        return base_url, key, cfg.api.stt_model, mode
+
+    def resolve_doubao_speech(self) -> tuple[str, str, str, Literal["api_key", "legacy_app"]]:
+        """Resolve unified (base_url, app_id, access_key, auth_mode) for Volcengine Doubao Speech (ASR & TTS)."""
+        with self._lock:
+            cfg = self.config
+        cred = cfg.api.providers.get("doubao_speech")
+        default_url = str(PROVIDER_PRESETS["doubao_speech"]["base_url"]).rstrip("/")
+        url = (cred.base_url.strip() if cred and cred.base_url else "") or default_url
+        app_id = (cred.app_id.strip() if cred and cred.app_id else "") or cfg.voice_out.doubao_tts_app_id.strip()
+        access_key = (cred.api_key.strip() if cred and cred.api_key else "") or cfg.voice_out.doubao_tts_access_key.strip()
+        auth_mode: Literal["api_key", "legacy_app"] = (
+            cred.auth_mode if cred and cred.auth_mode in ("api_key", "legacy_app") else cfg.voice_out.doubao_tts_auth_mode
+        )
+        return url.rstrip("/"), app_id, access_key, auth_mode
+
+    def resolve_deepseek_tts(self) -> tuple[str, str]:
+        """Resolve DeepSeek credentials specifically for /tools/tts even if LLM uses another provider."""
+        with self._lock:
+            cfg = self.config
+        cred = cfg.api.providers.get("deepseek")
+        if cred and cred.api_key.strip():
+            url = (cred.base_url.strip() or str(PROVIDER_PRESETS["deepseek"]["base_url"])).rstrip("/")
+            return url, cred.api_key.strip()
+        llm_url, llm_key, _ = self.resolve_llm()
+        if llm_key.strip() and is_deepseek_base_url(llm_url):
+            return llm_url, llm_key.strip()
+        return str(PROVIDER_PRESETS["deepseek"]["base_url"]).rstrip("/"), ""
+
+    def has_any_api_key(self) -> bool:
+        with self._lock:
+            cfg = self.config
+        if cfg.api.api_key.strip():
+            return True
+        if cfg.voice_out.doubao_tts_access_key.strip():
+            return True
+        if any(c.api_key.strip() for c in cfg.api.providers.values()):
+            return True
+        for ov in (cfg.api.llm_override, cfg.api.vlm_override, cfg.api.stt_override):
+            if ov.enabled and ov.api_key.strip():
+                return True
+        return False
 
     def get_glossary(self) -> tuple[str, str]:
         with self._lock:
