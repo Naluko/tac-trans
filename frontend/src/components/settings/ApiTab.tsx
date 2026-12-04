@@ -42,7 +42,11 @@ interface Props {
   doubaoTtsVoicesV3: TtsVoice[];
   doubaoTtsVoicesV2: TtsVoice[];
   doubaoTtsResources: TtsVoice[];
-  testingProvider: string | null;
+  fishTtsModels?: TtsVoice[];
+  fishTtsVoicesEn?: TtsVoice[];
+  fishTtsVoicesRu?: TtsVoice[];
+  testingProvider?: string | null;
+  testingProviders?: Record<string, boolean>;
   testingStt: boolean;
   testingTts: boolean;
   onChange: (next: AppConfig) => void;
@@ -58,22 +62,35 @@ function shortProviderLabel(presets: Record<string, ProviderPreset>, pid: string
   return full.split('(')[0].trim();
 }
 
+function isDeepseekHost(baseUrl?: string): boolean {
+  if (!baseUrl) return false;
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === 'deepseek.com' || host.endsWith('.deepseek.com');
+  } catch {
+    return false;
+  }
+}
+
 function inferSttMode(
   providerId: string,
   modelId: string,
-  preset?: ProviderPreset
+  preset?: ProviderPreset,
+  baseUrl?: string
 ): 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions' {
   const low = (modelId || '').toLowerCase();
   if (providerId === 'doubao_speech') return 'doubao_asr';
-  if (providerId === 'deepseek') return 'deepseek_asr';
+  const cleanUrl = (baseUrl || '').trim();
+  if ((providerId === 'deepseek' && (!cleanUrl || isDeepseekHost(cleanUrl))) || isDeepseekHost(cleanUrl)) {
+    return 'deepseek_asr';
+  }
   const matchedOpt = preset?.recommended_stt?.find((o) => o.model === modelId);
   if (matchedOpt) return matchedOpt.mode;
   if (
-    providerId === 'dashscope' ||
-    providerId === 'gemini' ||
     low.includes('omni') ||
     low.includes('gemini-') ||
-    low.includes('gpt-4o-audio')
+    low.includes('gpt-4o-audio') ||
+    ((providerId === 'dashscope' || providerId === 'gemini') && (!cleanUrl || !isDeepseekHost(cleanUrl)))
   ) {
     return 'chat_audio';
   }
@@ -92,7 +109,11 @@ export function ApiTab({
   doubaoTtsVoicesV3,
   doubaoTtsVoicesV2,
   doubaoTtsResources,
-  testingProvider,
+  fishTtsModels = [],
+  fishTtsVoicesEn = [],
+  fishTtsVoicesRu = [],
+  testingProvider = null,
+  testingProviders,
   testingStt,
   testingTts,
   onChange,
@@ -103,11 +124,15 @@ export function ApiTab({
   onTestTts,
 }: Props) {
   const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
+  const [customModelInputs, setCustomModelInputs] = useState<Record<string, boolean>>({});
   const [missingKeyPrompt, setMissingKeyPrompt] = useState<{
     title: string;
     missingProviders: string[];
   } | null>(null);
   const [highlightedProviders, setHighlightedProviders] = useState<string[]>([]);
+
+  const isTestingProvider = (pid: string): boolean =>
+    Boolean(testingProviders?.[pid] || testingProvider === pid);
 
   const providerEntries = Object.entries(presets);
   const llmVlmEntries = providerEntries.filter(([, meta]) => meta.supports_llm !== false);
@@ -115,11 +140,7 @@ export function ApiTab({
     ([pid, meta]) => meta.supports_stt !== false || pid === (draft.api.stt_provider || draft.api.preset)
   );
   const providersMap = draft.api.providers || {};
-  const hasProviderKey = (pid: string): boolean => {
-    if (Boolean(providersMap[pid]?.api_key?.trim())) return true;
-    if (pid === 'doubao_speech' && Boolean(draft.voice_out.doubao_tts_access_key?.trim())) return true;
-    return false;
-  };
+  const hasProviderKey = (pid: string): boolean => Boolean(providersMap[pid]?.api_key?.trim());
 
   const configuredCount = providerEntries.filter(([pid]) => hasProviderKey(pid)).length;
   const effLlmProv = draft.api.llm_provider || draft.api.preset || 'deepseek';
@@ -128,13 +149,11 @@ export function ApiTab({
 
   const updateProviderCred = (
     pid: string,
-    patch: { base_url?: string; api_key?: string; app_id?: string; auth_mode?: 'api_key' | 'legacy_app' }
+    patch: { base_url?: string; api_key?: string }
   ) => {
     const prevCred = providersMap[pid] || {
       base_url: presets[pid]?.base_url || '',
       api_key: '',
-      app_id: '',
-      auth_mode: 'api_key',
     };
     const nextCred = { ...prevCred, ...patch };
     const nextApi = {
@@ -149,13 +168,7 @@ export function ApiTab({
       if (patch.api_key !== undefined) nextApi.api_key = patch.api_key;
       if (patch.base_url !== undefined) nextApi.base_url = patch.base_url;
     }
-    const nextVoiceOut = { ...draft.voice_out };
-    if (pid === 'doubao_speech') {
-      if (patch.api_key !== undefined) nextVoiceOut.doubao_tts_access_key = patch.api_key;
-      if (patch.app_id !== undefined) nextVoiceOut.doubao_tts_app_id = patch.app_id;
-      if (patch.auth_mode !== undefined) nextVoiceOut.doubao_tts_auth_mode = patch.auth_mode;
-    }
-    onChange({ ...draft, api: nextApi, voice_out: nextVoiceOut });
+    onChange({ ...draft, api: nextApi });
   };
 
   const renderModelSelector = (opts: {
@@ -178,29 +191,60 @@ export function ApiTab({
     } = opts;
     const isKnown = builtinOptions.some((o) => o.id === value);
     const docsUrl = presets[providerId]?.docs_url || '';
+    const forceCustom = providerId === 'custom' || builtinOptions.length === 0 || Boolean(customModelInputs[label]);
 
     return (
       <div className="space-y-1.5">
-        <label className="block text-slate-300 font-medium">{label}</label>
+        <div className="flex items-center justify-between gap-2">
+          <label className="block text-slate-300 font-medium">{label}</label>
+          {builtinOptions.length > 0 && providerId !== 'custom' && (
+            <button
+              type="button"
+              onClick={() =>
+                setCustomModelInputs((prev) => ({ ...prev, [label]: !prev[label] }))
+              }
+              className="text-[11px] text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+            >
+              {forceCustom ? '返回推荐列表' : '手填自定义模型 ID'}
+            </button>
+          )}
+        </div>
         <div className="flex flex-wrap gap-2">
-          <select
-            value={value || builtinOptions[0]?.id || ''}
-            onChange={(e) => onSelectModel(e.target.value)}
-            className={`flex-1 min-w-[200px] rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100 font-mono text-xs focus:outline-none ${accentRing}`}
-          >
-            {builtinOptions.length > 0 && (
-              <optgroup label="内置推荐模型">
-                {builtinOptions.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label || opt.id}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-            {!isKnown && value && (
-              <option value={value}>{value} (当前配置)</option>
-            )}
-          </select>
+          {forceCustom ? (
+            <input
+              type="text"
+              value={value}
+              onChange={(e) => onSelectModel(e.target.value)}
+              placeholder="输入任意模型 ID（例如 gpt-4o-mini / qwen3-max）"
+              className={`flex-1 min-w-[200px] rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100 font-mono text-xs focus:outline-none ${accentRing}`}
+            />
+          ) : (
+            <select
+              value={value || builtinOptions[0]?.id || ''}
+              onChange={(e) => {
+                if (e.target.value === '__custom__') {
+                  setCustomModelInputs((prev) => ({ ...prev, [label]: true }));
+                  return;
+                }
+                onSelectModel(e.target.value);
+              }}
+              className={`flex-1 min-w-[200px] rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100 font-mono text-xs focus:outline-none ${accentRing}`}
+            >
+              {builtinOptions.length > 0 && (
+                <optgroup label="内置推荐模型">
+                  {builtinOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label || opt.id}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {!isKnown && value && (
+                <option value={value}>{value} (当前配置)</option>
+              )}
+              <option value="__custom__">自定义填写其他模型 ID...</option>
+            </select>
+          )}
 
           {docsUrl && (
             <a
@@ -274,7 +318,9 @@ export function ApiTab({
           ? `DeepSeek · ${draft.voice_out.deepseek_tts_voice}`
           : draft.voice_out.tts_engine === 'doubao_tts'
             ? `豆包语音 · ${draft.voice_out.doubao_tts_resource_id}`
-            : 'Edge-TTS (免费)',
+            : draft.voice_out.tts_engine === 'fish_tts'
+              ? `Fish Audio · ${draft.voice_out.fish_tts_model || 's3-pro-free'}`
+              : 'Edge-TTS (免费)',
       icon: <Volume2 className="h-3.5 w-3.5" />,
       accent: 'text-rose-300 border-rose-500/40 bg-rose-500/15',
     },
@@ -480,23 +526,14 @@ export function ApiTab({
 
             <div className="space-y-2.5">
               {providerEntries.map(([pid, meta]) => {
-                const rawCred = providersMap[pid] || {
+                const cred = providersMap[pid] || {
                   base_url: meta.base_url,
                   api_key: '',
-                  app_id: '',
                 };
-                const cred =
-                  pid === 'doubao_speech'
-                    ? {
-                        ...rawCred,
-                        api_key: rawCred.api_key || draft.voice_out.doubao_tts_access_key || '',
-                        app_id: rawCred.app_id || draft.voice_out.doubao_tts_app_id || '',
-                      }
-                    : rawCred;
                 const configured = hasProviderKey(pid);
                 const needsAttention = !configured && highlightedProviders.includes(pid);
                 const revealed = Boolean(revealedKeys[pid]);
-                const isTesting = testingProvider === pid;
+                const isTesting = isTestingProvider(pid);
                 return (
                   <div
                     key={pid}
@@ -569,64 +606,15 @@ export function ApiTab({
 
                     <p className="text-[11px] text-slate-400 leading-snug">{meta.description}</p>
 
-                    {meta.requires_app_id && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                        <span className="text-slate-400">控制台鉴权方式：</span>
-                        <div className="flex rounded-md border border-slate-700 bg-slate-900 p-0.5">
-                          <button
-                            type="button"
-                            onClick={() => updateProviderCred(pid, { auth_mode: 'api_key' })}
-                            className={`px-2 py-0.5 rounded transition ${
-                              (cred.auth_mode || draft.voice_out.doubao_tts_auth_mode || 'api_key') === 'api_key'
-                                ? 'bg-amber-500/25 text-amber-200 font-semibold'
-                                : 'text-slate-400 hover:text-slate-200'
-                            }`}
-                          >
-                            新版 API Key (推荐 · X-Api-Key)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => updateProviderCred(pid, { auth_mode: 'legacy_app' })}
-                            className={`px-2 py-0.5 rounded transition ${
-                              (cred.auth_mode || draft.voice_out.doubao_tts_auth_mode) === 'legacy_app'
-                                ? 'bg-slate-700 text-slate-100 font-semibold'
-                                : 'text-slate-400 hover:text-slate-200'
-                            }`}
-                          >
-                            旧版 App ID + Access Token
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    <div
-                      className={`grid grid-cols-1 gap-2 ${
-                        meta.requires_app_id &&
-                        (cred.auth_mode || draft.voice_out.doubao_tts_auth_mode) === 'legacy_app'
-                          ? 'sm:grid-cols-3'
-                          : 'sm:grid-cols-2'
-                      }`}
-                    >
-                      {meta.requires_app_id &&
-                        (cred.auth_mode || draft.voice_out.doubao_tts_auth_mode) === 'legacy_app' && (
-                          <input
-                            type="text"
-                            value={cred.app_id || ''}
-                            onChange={(e) => updateProviderCred(pid, { app_id: e.target.value })}
-                            placeholder="填入旧版控制台 App ID"
-                            className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono text-[11px] focus:border-amber-400 focus:outline-none"
-                          />
-                        )}
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       <div className="relative">
                         <input
                           type={revealed ? 'text' : 'password'}
                           value={cred.api_key}
                           onChange={(e) => updateProviderCred(pid, { api_key: e.target.value })}
                           placeholder={
-                            meta.requires_app_id
-                              ? (cred.auth_mode || draft.voice_out.doubao_tts_auth_mode) === 'legacy_app'
-                                ? '填入旧版 Access Token'
-                                : '填入新版控制台 API Key (X-Api-Key)'
+                            pid === 'doubao_speech'
+                              ? '填入豆包语音控制台 API Key (X-Api-Key)'
                               : `填入 ${shortProviderLabel(presets, pid)} API Key`
                           }
                           className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 pr-8 text-slate-100 font-mono text-[11px] focus:border-cyan-500 focus:outline-none"
@@ -725,10 +713,10 @@ export function ApiTab({
                   <button
                     type="button"
                     onClick={() => onTestProvider(effLlmProv, draft.api.llm_model, 'llm')}
-                    disabled={testingProvider === effLlmProv || !hasProviderKey(effLlmProv)}
+                    disabled={isTestingProvider(effLlmProv) || !hasProviderKey(effLlmProv)}
                     className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 shrink-0"
                   >
-                    {testingProvider === effLlmProv ? (
+                    {isTestingProvider(effLlmProv) ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <CheckCircle2 className="h-3.5 w-3.5" />
@@ -832,10 +820,10 @@ export function ApiTab({
                   <button
                     type="button"
                     onClick={() => onTestProvider(effVlmProv, draft.api.vlm_model, 'vlm')}
-                    disabled={testingProvider === effVlmProv || !hasProviderKey(effVlmProv)}
+                    disabled={isTestingProvider(effVlmProv) || !hasProviderKey(effVlmProv)}
                     className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 shrink-0"
                   >
-                    {testingProvider === effVlmProv ? (
+                    {isTestingProvider(effVlmProv) ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <CheckCircle2 className="h-3.5 w-3.5" />
@@ -910,7 +898,12 @@ export function ApiTab({
                       api: {
                         ...draft.api,
                         stt_provider: pid,
-                        stt_mode: inferSttMode(pid, nextModel, meta),
+                        stt_mode: inferSttMode(
+                          pid,
+                          nextModel,
+                          meta,
+                          providersMap[pid]?.base_url || meta?.base_url
+                        ),
                         stt_model: nextModel,
                       },
                     });
@@ -941,7 +934,12 @@ export function ApiTab({
                     api: {
                       ...draft.api,
                       stt_model: m,
-                      stt_mode: inferSttMode(effSttProv, m, presets[effSttProv]),
+                      stt_mode: inferSttMode(
+                        effSttProv,
+                        m,
+                        presets[effSttProv],
+                        providersMap[effSttProv]?.base_url || presets[effSttProv]?.base_url
+                      ),
                     },
                   }),
                 actionButton: (
@@ -975,7 +973,7 @@ export function ApiTab({
                     语音合成引擎与音色 (P3 / P4 TTS)
                   </div>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    DeepSeek TTS 可直接复用密钥池里的 DeepSeek Key；也可选择火山引擎豆包大模型 TTS 或免费 Edge-TTS。
+                    DeepSeek TTS 可直接复用密钥池里的 DeepSeek Key；也可选择火山引擎豆包大模型 TTS、Fish Audio TTS（活动模型 s3-pro-free 限时免费）或免费 Edge-TTS。
                   </p>
                 </div>
                 <div className="flex flex-wrap rounded-md border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
@@ -1010,6 +1008,22 @@ export function ApiTab({
                     }`}
                   >
                     火山豆包语音 TTS（拟真）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        voice_out: { ...draft.voice_out, tts_engine: 'fish_tts' },
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded transition ${
+                      draft.voice_out.tts_engine === 'fish_tts'
+                        ? 'bg-emerald-500/25 text-emerald-200 font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Fish Audio（限时免费）
                   </button>
                   <button
                     type="button"
@@ -1070,16 +1084,6 @@ export function ApiTab({
                 </div>
               ) : draft.voice_out.tts_engine === 'doubao_tts' ? (
                 (() => {
-                  const dsCred = providersMap['doubao_speech'] || {
-                    base_url: presets['doubao_speech']?.base_url || 'https://openspeech.bytedance.com',
-                    api_key: '',
-                    app_id: '',
-                    auth_mode: 'api_key',
-                  };
-                  const effAuthMode =
-                    draft.voice_out.doubao_tts_auth_mode || dsCred.auth_mode || 'api_key';
-                  const effAppId = dsCred.app_id || draft.voice_out.doubao_tts_app_id || '';
-                  const effAccessKey = dsCred.api_key || draft.voice_out.doubao_tts_access_key || '';
                   const isV3 = draft.voice_out.doubao_tts_resource_id === 'seed-tts-3.0';
                   const activeDoubaoVoices = isV3 ? doubaoTtsVoicesV3 : doubaoTtsVoicesV2;
                   const speedMultiplier = (1 + (draft.voice_out.doubao_tts_speech_rate ?? 0) / 100).toFixed(1);
@@ -1117,10 +1121,11 @@ export function ApiTab({
 
                   return (
                     <div className="space-y-3">
+                      {renderMissingKeyBanner('doubao_speech', '火山豆包语音 (用于豆包 TTS)')}
+
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200/90">
                         <span>
-                          走独立的<strong>火山「豆包语音」控制台</strong>（非火山方舟）：请创建新版{' '}
-                          <code className="px-1 rounded bg-slate-900">API Key</code>（TTS 3.0 / 2.0 / ASR 通用）。
+                          已统一复用「API Key 管理」中的<strong>火山豆包语音</strong> API Key (<code className="px-1 rounded bg-slate-900">X-Api-Key</code>)，TTS 3.0 / 2.0 / ASR 共用。
                         </span>
                         <a
                           href="https://console.volcengine.com/speech/app"
@@ -1131,105 +1136,6 @@ export function ApiTab({
                           豆包语音控制台
                           <ExternalLink className="h-3 w-3" />
                         </a>
-                      </div>
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                        <span className="text-slate-400">
-                          鉴权方式{isV3 ? '（TTS 3.0 仅支持新版 API Key）' : ''}：
-                        </span>
-                        <div className="flex rounded-md border border-slate-700 bg-slate-900 p-0.5">
-                          <button
-                            type="button"
-                            onClick={() => updateProviderCred('doubao_speech', { auth_mode: 'api_key' })}
-                            className={`px-2 py-0.5 rounded transition ${
-                              effAuthMode === 'api_key' || isV3
-                                ? 'bg-amber-500/25 text-amber-200 font-semibold'
-                                : 'text-slate-400 hover:text-slate-200'
-                            }`}
-                          >
-                            新版 API Key（推荐）
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isV3}
-                            onClick={() => updateProviderCred('doubao_speech', { auth_mode: 'legacy_app' })}
-                            className={`px-2 py-0.5 rounded transition disabled:opacity-40 ${
-                              !isV3 && effAuthMode === 'legacy_app'
-                                ? 'bg-slate-700 text-slate-100 font-semibold'
-                                : 'text-slate-400 hover:text-slate-200'
-                            }`}
-                          >
-                            旧版 App ID + Token
-                          </button>
-                        </div>
-                      </div>
-
-                      <div
-                        className={`grid grid-cols-1 gap-2.5 ${
-                          !isV3 && effAuthMode === 'legacy_app' ? 'sm:grid-cols-2' : ''
-                        }`}
-                      >
-                        {!isV3 && effAuthMode === 'legacy_app' && (
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">
-                              旧版 App ID（豆包语音应用 ID）
-                            </label>
-                            <input
-                              type="text"
-                              value={effAppId}
-                              onChange={(e) =>
-                                updateProviderCred('doubao_speech', { app_id: e.target.value })
-                              }
-                              placeholder="如 1234567890"
-                              className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono text-[11px] focus:border-amber-400 focus:outline-none"
-                            />
-                          </div>
-                        )}
-                        <div>
-                          <div className="flex items-center justify-between mb-1">
-                            <label className="text-[11px] text-slate-400">
-                              {!isV3 && effAuthMode === 'legacy_app'
-                                ? '旧版 Access Token'
-                                : '豆包语音 API Key (X-Api-Key)'}
-                            </label>
-                            <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-300">
-                              <Lock className="h-2.5 w-2.5" />
-                              DPAPI 加密
-                            </span>
-                          </div>
-                          <div className="relative">
-                            <input
-                              type={revealedKeys['doubao_speech'] ? 'text' : 'password'}
-                              value={effAccessKey}
-                              onChange={(e) =>
-                                updateProviderCred('doubao_speech', { api_key: e.target.value })
-                              }
-                              placeholder={
-                                !isV3 && effAuthMode === 'legacy_app'
-                                  ? '填入旧版 Access Token'
-                                  : '填入豆包语音控制台生成的 API Key'
-                              }
-                              className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 pr-8 text-slate-100 font-mono text-[11px] focus:border-amber-400 focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setRevealedKeys((prev) => ({
-                                  ...prev,
-                                  doubao_speech: !prev.doubao_speech,
-                                }))
-                              }
-                              className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
-                              title={revealedKeys['doubao_speech'] ? '隐藏密钥' : '显示密钥'}
-                            >
-                              {revealedKeys['doubao_speech'] ? (
-                                <EyeOff className="h-3.5 w-3.5" />
-                              ) : (
-                                <Eye className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                          </div>
-                        </div>
                       </div>
 
                       {/* 模型版本：仅保留 TTS 3.0 与 TTS 2.0 */}
@@ -1521,6 +1427,525 @@ export function ApiTab({
                     </div>
                   );
                 })()
+              ) : draft.voice_out.tts_engine === 'fish_tts' ? (
+                (() => {
+                  const defaultFishModel = fishTtsModels[0]?.id || 's3-pro-free';
+                  const curModel = draft.voice_out.fish_tts_model || defaultFishModel;
+                  const fishEnOptions =
+                    fishTtsVoicesEn.length > 0
+                      ? fishTtsVoicesEn
+                      : [
+                          { id: '', name: '模型默认音色（不指定 reference_id）' },
+                          { id: 'bf322df2096a46f18c579d0baa36f41d', name: 'Adrian（官方英语男声 · 沉稳可靠推荐）' },
+                          { id: '536d3a5e000945adb7038665781a4aca', name: 'Ethan（官方英语男声 · 清晰自然）' },
+                          { id: '79d0bd3e4e5444b18f7b6d89b5927bf1', name: 'Jordan（官方英语男声 · 有力干脆）' },
+                          { id: '933563129e564b19a115bedd57b7406a', name: 'Sarah（官方英语女声 · 最热门自然）' },
+                          { id: '9a9cf47702da476aa4629e2506d4a857', name: 'Hannah（官方英语女声 · 对话流畅）' },
+                          { id: 'e3cd384158934cc9a01029cd7d278634', name: 'Laura（官方英语女声 · 自信清晰）' },
+                        ];
+                  const fishRuOptions =
+                    fishTtsVoicesRu.length > 0
+                      ? fishTtsVoicesRu
+                      : [
+                          { id: '', name: '复用英语音色 / 模型默认' },
+                          { id: 'b871e425b6c0442baa5cf73f6c336bbe', name: 'Artyom / Артём（官方俄语男声 · 清晰自信推荐）' },
+                          { id: 'de9a2c99fcee4dfbbaec90327eab36d8', name: 'Egor / Егор（官方俄语男声 · 冷静沉稳）' },
+                          { id: '2911dfe1c9d54419b24ed8c4a1489355', name: 'Dmitri / Дмитрий（官方俄语男声 · 干脆利落）' },
+                          { id: 'bf75c2e80b0e441485eeec20330a75fa', name: 'Polina / Полина（官方俄语女声 · 清晰自信）' },
+                          { id: '911cdc7841634850ba72d88f5ed8c576', name: 'Kira / Кира（官方俄语女声 · 明亮自然）' },
+                          { id: '7adab54c80d34cba8c11463ab1502c9a', name: 'Maria / Мария（官方俄语女声 · 标准清晰）' },
+                        ];
+                  const curSpeed = draft.voice_out.fish_tts_speed ?? 1.0;
+                  const curVolume = draft.voice_out.fish_tts_volume ?? 0;
+                  const curTemp = draft.voice_out.fish_tts_temperature ?? 0.7;
+                  const curTopP = draft.voice_out.fish_tts_top_p ?? 0.7;
+                  const curChunkLen = draft.voice_out.fish_tts_chunk_length ?? 200;
+                  const curLatency = draft.voice_out.fish_tts_latency || 'balanced';
+                  const curBitrate = draft.voice_out.fish_tts_mp3_bitrate ?? 128;
+                  const curNormalize = draft.voice_out.fish_tts_normalize ?? true;
+                  const emotionPresets = [
+                    { tag: '', label: '默认（无标签）' },
+                    { tag: '[calm]', label: '冷静 [calm]' },
+                    { tag: '[serious]', label: '严肃 [serious]' },
+                    { tag: '[urgent]', label: '紧迫 [urgent]' },
+                    { tag: '[excited]', label: '兴奋 [excited]' },
+                    { tag: '[whisper]', label: '低语 [whisper]' },
+                  ];
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-100/90">
+                        <span>
+                          走独立的 <strong>Fish Audio OpenAPI</strong>（<code className="px-1 rounded bg-slate-900">POST /v1/tts</code> · 模型{' '}
+                          <code className="px-1 rounded bg-slate-900 text-emerald-300">{curModel}</code> 限时免费一个月），无需加入全局厂商密钥池。
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <a
+                            href="https://fish.audio/discovery"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-100 hover:bg-emerald-500/25"
+                          >
+                            音色库
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                          <a
+                            href="https://fish.audio/app/api-keys/"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded border border-emerald-400/50 bg-emerald-500/20 px-2 py-0.5 font-semibold text-emerald-100 hover:bg-emerald-500/30"
+                          >
+                            获取 API Key
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </div>
+                      </div>
+
+                      {/* API Key & Base URL */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="text-[11px] text-slate-400">
+                              Fish Audio API Key (Bearer Token)
+                            </label>
+                            <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-300">
+                              <Lock className="h-2.5 w-2.5" />
+                              DPAPI 加密
+                            </span>
+                          </div>
+                          <div className="relative">
+                            <input
+                              type={revealedKeys['fish_tts'] ? 'text' : 'password'}
+                              value={draft.voice_out.fish_tts_api_key || ''}
+                              onChange={(e) =>
+                                onChange({
+                                  ...draft,
+                                  voice_out: {
+                                    ...draft.voice_out,
+                                    fish_tts_api_key: e.target.value,
+                                  },
+                                })
+                              }
+                              placeholder="填入 Fish Audio API Key"
+                              className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 pr-8 text-slate-100 font-mono text-[11px] focus:border-emerald-400 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setRevealedKeys((prev) => ({
+                                  ...prev,
+                                  fish_tts: !prev.fish_tts,
+                                }))
+                              }
+                              className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-200"
+                              title={revealedKeys['fish_tts'] ? '隐藏密钥' : '显示密钥'}
+                            >
+                              {revealedKeys['fish_tts'] ? (
+                                <EyeOff className="h-3.5 w-3.5" />
+                              ) : (
+                                <Eye className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            API Base URL（默认官方地址，可填自建代理）
+                          </label>
+                          <input
+                            type="text"
+                            value={draft.voice_out.fish_tts_base_url ?? 'https://api.fish.audio'}
+                            onChange={(e) =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  fish_tts_base_url: e.target.value,
+                                },
+                              })
+                            }
+                            placeholder="https://api.fish.audio"
+                            className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono text-[11px] focus:border-emerald-400 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      {/* 音色选择（官方默认英文/俄文音色下拉 + 自定义 reference_id） */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {(
+                          [
+                            {
+                              field: 'fish_tts_reference_id',
+                              label: '音色 · 英语输出 (官方默认 / 自定义 ID)',
+                              val: draft.voice_out.fish_tts_reference_id || '',
+                              options: fishEnOptions,
+                              placeholder: '留空用默认，或粘贴自定义 reference_id',
+                            },
+                            {
+                              field: 'fish_tts_reference_id_ru',
+                              label: '音色 · 俄语输出 (官方默认 / 留空复用英语)',
+                              val: draft.voice_out.fish_tts_reference_id_ru || '',
+                              options: fishRuOptions,
+                              placeholder: '留空复用英语，或粘贴自定义 reference_id',
+                            },
+                          ] as const
+                        ).map((item) => {
+                          const matched = item.options.some((v) => v.id === item.val);
+                          return (
+                            <div key={item.field} className="space-y-1.5">
+                              <label className="block text-[11px] text-slate-400">{item.label}</label>
+                              <select
+                                value={matched ? item.val : '__custom'}
+                                onChange={(e) => {
+                                  if (e.target.value === '__custom') return;
+                                  onChange({
+                                    ...draft,
+                                    voice_out: {
+                                      ...draft.voice_out,
+                                      [item.field]: e.target.value,
+                                    },
+                                  });
+                                }}
+                                className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 text-[11px]"
+                              >
+                                {item.options.map((v) => (
+                                  <option key={v.id || '__default'} value={v.id}>
+                                    {v.name}
+                                  </option>
+                                ))}
+                                <option value="__custom">自定义 reference_id...</option>
+                              </select>
+                              <input
+                                type="text"
+                                value={item.val}
+                                onChange={(e) =>
+                                  onChange({
+                                    ...draft,
+                                    voice_out: {
+                                      ...draft.voice_out,
+                                      [item.field]: e.target.value,
+                                    },
+                                  })
+                                }
+                                placeholder={item.placeholder}
+                                className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono text-[11px] focus:border-emerald-400 focus:outline-none"
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* 情感 / 语气控制标签 */}
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="text-[11px] text-slate-400">
+                            语气 / 情感前缀标签（S3 Pro 支持如 <code className="text-emerald-300">[calm]</code>、
+                            <code className="text-emerald-300">[urgent]</code> 等控制表达）
+                          </label>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {emotionPresets.map((item) => (
+                            <button
+                              key={item.tag || 'none'}
+                              type="button"
+                              onClick={() =>
+                                onChange({
+                                  ...draft,
+                                  voice_out: {
+                                    ...draft.voice_out,
+                                    fish_tts_emotion: item.tag,
+                                  },
+                                })
+                              }
+                              className={`rounded border px-2 py-0.5 text-[11px] transition ${
+                                (draft.voice_out.fish_tts_emotion || '') === item.tag
+                                  ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200 font-semibold'
+                                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
+                              }`}
+                            >
+                              {item.label}
+                            </button>
+                          ))}
+                          <input
+                            type="text"
+                            value={draft.voice_out.fish_tts_emotion || ''}
+                            onChange={(e) =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  fish_tts_emotion: e.target.value,
+                                },
+                              })
+                            }
+                            placeholder="或手动输入标签如 [serious]"
+                            className="flex-1 min-w-[160px] rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-100 font-mono text-[11px] focus:border-emerald-400 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      {/* 韵律与采样精调：语速 / 音量 / Temperature / Top-P */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
+                            <span>语速 (prosody.speed)</span>
+                            <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-emerald-300">
+                              {curSpeed.toFixed(2)}x
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.5}
+                            max={2.0}
+                            step={0.05}
+                            value={curSpeed}
+                            onChange={(e) =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  fish_tts_speed: Number(e.target.value),
+                                },
+                              })
+                            }
+                            className="w-full accent-emerald-400"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
+                            <span>音量增益 (prosody.volume)</span>
+                            <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-cyan-300">
+                              {curVolume > 0 ? `+${curVolume}` : curVolume} dB
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-20}
+                            max={20}
+                            step={1}
+                            value={curVolume}
+                            onChange={(e) =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  fish_tts_volume: Number(e.target.value),
+                                },
+                              })
+                            }
+                            className="w-full accent-emerald-400"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
+                            <span>音色随机度 (temperature · 越低越稳)</span>
+                            <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-amber-300">
+                              {curTemp.toFixed(2)}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={curTemp}
+                            onChange={(e) =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  fish_tts_temperature: Number(e.target.value),
+                                },
+                              })
+                            }
+                            className="w-full accent-emerald-400"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-300 mb-1">
+                            <span>核采样多样性 (top_p)</span>
+                            <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-violet-300">
+                              {curTopP.toFixed(2)}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={curTopP}
+                            onChange={(e) =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  fish_tts_top_p: Number(e.target.value),
+                                },
+                              })
+                            }
+                            className="w-full accent-emerald-400"
+                          />
+                        </div>
+                      </div>
+
+                      {/* 延迟模式 / 分段长度 / 码率 / 文本规范化 */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">延迟模式 (latency)</label>
+                          <div className="grid grid-cols-2 rounded-md border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onChange({
+                                  ...draft,
+                                  voice_out: { ...draft.voice_out, fish_tts_latency: 'balanced' },
+                                })
+                              }
+                              className={`py-1 rounded transition ${
+                                curLatency === 'balanced'
+                                  ? 'bg-emerald-500/25 text-emerald-200 font-semibold'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              低延迟 (推荐)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onChange({
+                                  ...draft,
+                                  voice_out: { ...draft.voice_out, fish_tts_latency: 'normal' },
+                                })
+                              }
+                              className={`py-1 rounded transition ${
+                                curLatency === 'normal'
+                                  ? 'bg-slate-700 text-slate-100 font-semibold'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              标准质量
+                            </button>
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
+                            <span>分段长度 (chunk_length)</span>
+                            <span className="font-mono text-slate-200">{curChunkLen}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={100}
+                            max={300}
+                            step={20}
+                            value={curChunkLen}
+                            onChange={(e) =>
+                              onChange({
+                                ...draft,
+                                voice_out: {
+                                  ...draft.voice_out,
+                                  fish_tts_chunk_length: Number(e.target.value),
+                                },
+                              })
+                            }
+                            className="w-full accent-emerald-400"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">MP3 码率 (kbps)</label>
+                          <div className="grid grid-cols-3 rounded-md border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
+                            {([64, 128, 192] as const).map((br) => (
+                              <button
+                                key={br}
+                                type="button"
+                                onClick={() =>
+                                  onChange({
+                                    ...draft,
+                                    voice_out: { ...draft.voice_out, fish_tts_mp3_bitrate: br },
+                                  })
+                                }
+                                className={`py-1 rounded font-mono transition ${
+                                  curBitrate === br
+                                    ? 'bg-emerald-500/25 text-emerald-200 font-semibold'
+                                    : 'text-slate-400 hover:text-slate-200'
+                                }`}
+                              >
+                                {br}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={curNormalize}
+                          onChange={(e) =>
+                            onChange({
+                              ...draft,
+                              voice_out: {
+                                ...draft.voice_out,
+                                fish_tts_normalize: e.target.checked,
+                              },
+                            })
+                          }
+                          className="accent-emerald-400"
+                        />
+                        <span>启用文本规范化 (normalize)：自动将数字、单位、缩写转换为自然口语读法</span>
+                      </label>
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChange({
+                              ...draft,
+                              voice_out: {
+                                ...draft.voice_out,
+                                fish_tts_model: 's3-pro-free',
+                                fish_tts_reference_id: '',
+                                fish_tts_reference_id_ru: '',
+                                fish_tts_emotion: '',
+                                fish_tts_speed: 1.0,
+                                fish_tts_volume: 0,
+                                fish_tts_temperature: 0.7,
+                                fish_tts_top_p: 0.7,
+                                fish_tts_latency: 'balanced',
+                                fish_tts_chunk_length: 200,
+                                fish_tts_normalize: true,
+                                fish_tts_mp3_bitrate: 128,
+                              },
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-300 hover:border-slate-500 hover:text-slate-100 transition"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          重置参数
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={onTestTts}
+                          disabled={testingTts}
+                          className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-1.5 font-semibold text-emerald-200 hover:bg-emerald-500/25 shrink-0"
+                        >
+                          {testingTts ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" />
+                          )}
+                          试听效果
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()
               ) : (
                 <>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1638,8 +2063,9 @@ export function ApiTab({
               )}
               <p className="text-[11px] text-slate-500">
                 说明：国内直连 Edge-TTS 偶发断连会触发兜底变声；使用{' '}
-                <strong>DeepSeek 官方 TTS</strong>（折后 ¥1.50/万字符）或{' '}
-                <strong>火山豆包语音 TTS</strong>（2.0 超拟真/声音复刻，支持自定义 `S_` 音色）均可确保国内直连稳定且双麦人声完全一致。
+                <strong>DeepSeek 官方 TTS</strong>（折后 ¥1.50/万字符）、{' '}
+                <strong>火山豆包语音 TTS</strong>（2.0 超拟真/声音复刻，支持自定义 `S_` 音色）或{' '}
+                <strong>Fish Audio TTS</strong>（活动模型 <code className="text-emerald-300">s3-pro-free</code> 限时免费一个月）均可确保双麦人声完全一致。
               </p>
             </div>
           </div>

@@ -284,7 +284,7 @@ export const TeammatePanel = memo(function TeammatePanel({
     }
   };
 
-  const handleDeviceChange = async (val: string) => {
+  const handleDeviceChange = async (val: string, explicitName?: string) => {
     if (busy) return;
     const idx = val === '' ? null : Number(val);
     const dev = devices.find((d) => d.index === idx);
@@ -293,10 +293,13 @@ export const TeammatePanel = memo(function TeammatePanel({
       const res = await api.updateConfig({
         audio_in: {
           loopback_device_index: idx,
-          loopback_device_name: dev?.name ?? '',
+          loopback_device_name: explicitName || dev?.name || '',
         },
       });
       onConfigChange(res.config);
+      if (idx !== null && !dev) {
+        onDevicesRefresh();
+      }
       if (running) {
         await api.stopAudioIn();
         await api.startAudioIn(idx);
@@ -578,7 +581,7 @@ export const TeammatePanel = memo(function TeammatePanel({
                                 type="button"
                                 disabled={busy || isCurrent}
                                 onClick={() => {
-                                  void handleDeviceChange(String(ep.loopback_index));
+                                  void handleDeviceChange(String(ep.loopback_index), ep.loopback_name);
                                 }}
                                 className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
                                   isCurrent

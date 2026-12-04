@@ -344,7 +344,9 @@ export function AudioTab({
                   ? `DeepSeek 官方 TTS (${draft.voice_out.deepseek_tts_voice})`
                   : draft.voice_out.tts_engine === 'doubao_tts'
                     ? `火山豆包语音 TTS (${draft.target_language === 'ru' ? draft.voice_out.doubao_tts_voice_ru : draft.voice_out.doubao_tts_voice})`
-                    : `Edge-TTS (${draft.target_language === 'ru' ? draft.voice_out.tts_voice_ru : draft.voice_out.tts_voice})`}
+                    : draft.voice_out.tts_engine === 'fish_tts'
+                      ? `Fish Audio TTS (${draft.voice_out.fish_tts_model || 's3-pro-free'})`
+                      : `Edge-TTS (${draft.target_language === 'ru' ? draft.voice_out.tts_voice_ru : draft.voice_out.tts_voice})`}
               </strong>
             </span>
           </div>
@@ -398,14 +400,13 @@ export function AudioTab({
                 className="w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
               >
                 <option value="">跟随系统默认播放设备</option>
-                {ioDevices.outputs
-                  .filter((d) => !d.is_virtual_mic)
-                  .map((d) => (
-                    <option key={d.index} value={d.index}>
-                      {d.is_default ? '[默认] ' : ''}
-                      {d.name}
-                    </option>
-                  ))}
+                {ioDevices.outputs.map((d) => (
+                  <option key={d.index} value={d.index}>
+                    {d.is_default ? '[默认] ' : ''}
+                    {d.is_virtual_mic ? '[虚拟设备] ' : ''}
+                    {d.name}
+                  </option>
+                ))}
               </select>
             </div>
           )}

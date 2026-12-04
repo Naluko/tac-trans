@@ -1,4 +1,4 @@
-import type { AudioProbeResponse, BootstrapData } from './types';
+import type { AppConfig, AudioProbeResponse, BootstrapData, EnvCheckReport } from './types';
 
 declare global {
   interface Window {
@@ -104,7 +104,20 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || `请求失败 (${res.status})`);
+    let msg = `请求失败 (${res.status})`;
+    if (typeof data.detail === 'string' && data.detail.trim()) {
+      msg = data.detail;
+    } else if (Array.isArray(data.detail)) {
+      const parts = data.detail
+        .map((item: { loc?: Array<string | number>; msg?: string }) => {
+          const field = Array.isArray(item?.loc) && item.loc.length > 0 ? String(item.loc[item.loc.length - 1]) : '';
+          const errMsg = item?.msg ? String(item.msg) : '';
+          return field && errMsg ? `${field}: ${errMsg}` : errMsg;
+        })
+        .filter(Boolean);
+      if (parts.length > 0) msg = parts.join('；');
+    }
+    throw new Error(msg);
   }
   return data as T;
 }
@@ -113,6 +126,8 @@ export const api = {
   bootstrap: () => request<BootstrapData>('/api/bootstrap'),
   refreshDevices: () =>
     request<Pick<BootstrapData, 'monitors' | 'loopback_devices' | 'io_devices'>>('/api/devices'),
+  envCheck: (checkNetwork = true) =>
+    request<EnvCheckReport>(`/api/env-check?network=${checkNetwork ? '1' : '0'}`),
   updateConfig: (patch: Record<string, unknown>) =>
     request<{ config: BootstrapData['config']; status: BootstrapData['status'] }>('/api/config', {
       method: 'PUT',
@@ -133,11 +148,10 @@ export const api = {
       }
     ),
   testStt: (draftStt: {
+    override_draft?: { api: Partial<AppConfig['api']>; voice_out?: Partial<AppConfig['voice_out']> };
     provider?: string;
     base_url?: string;
     api_key?: string;
-    app_id?: string;
-    auth_mode?: 'api_key' | 'legacy_app';
     stt_mode?: 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions';
     model?: string;
   }) =>

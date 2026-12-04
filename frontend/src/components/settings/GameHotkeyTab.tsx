@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { formatHotkey } from '../../utils/hotkey';
 import { HotkeyRecorder } from '../HotkeyRecorder';
 import type { AppConfig, GameProfile } from '../../types';
@@ -9,6 +10,7 @@ interface Props {
 }
 
 export function GameHotkeyTab({ draft, gameProfiles, onChange }: Props) {
+  const [activeRecorderKey, setActiveRecorderKey] = useState<string | null>(null);
   const setHotkey = (key: keyof AppConfig['hotkeys'], val: string) => {
     onChange({ ...draft, hotkeys: { ...draft.hotkeys, [key]: val } });
   };
@@ -256,7 +258,7 @@ export function GameHotkeyTab({ draft, gameProfiles, onChange }: Props) {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <p className="text-xs text-slate-400">CapsLock 用作全局热键时，Windows 仍会切换大小写状态。</p>
+          <p className="text-xs text-slate-400 sm:col-span-2">CapsLock 用作全局热键时，Windows 仍会切换大小写状态。</p>
           {hotkeyCards.map((card) => (
             <div key={card.key}>
               <div className="flex items-center justify-between mb-1">
@@ -266,7 +268,10 @@ export function GameHotkeyTab({ draft, gameProfiles, onChange }: Props) {
                     <button
                       key={label}
                       type="button"
-                      onClick={() => card.onApply(val)}
+                      onClick={() => {
+                        setActiveRecorderKey(null);
+                        card.onApply(val);
+                      }}
                       className={`rounded bg-slate-800 px-1.5 py-0.5 text-[10px] ${card.colorClass} hover:bg-slate-700`}
                     >
                       {label}
@@ -279,6 +284,12 @@ export function GameHotkeyTab({ draft, gameProfiles, onChange }: Props) {
                 value={card.value}
                 colorClass={card.colorClass}
                 placeholder={card.placeholder}
+                isRecording={activeRecorderKey === card.key}
+                onRecordingChange={(next) =>
+                  setActiveRecorderKey((prev) =>
+                    next ? card.key : prev === card.key ? null : prev
+                  )
+                }
                 onChange={card.onApply}
               />
             </div>

@@ -20,20 +20,21 @@ export function LogsModal({ open, logs, onClose, onNotify }: Props) {
     () => ['全部', ...Array.from(new Set(logs.map((l) => l.module)))],
     [logs]
   );
+  const effectiveModule = modules.includes(moduleFilter) ? moduleFilter : '全部';
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return logs.filter((l) => {
       if (levelFilter === 'error' && l.level !== 'error') return false;
       if (levelFilter === 'warn_err' && l.level === 'info') return false;
-      if (moduleFilter !== '全部' && l.module !== moduleFilter) return false;
+      if (effectiveModule !== '全部' && l.module !== effectiveModule) return false;
       if (q) {
         const hay = `${l.module} ${l.message} ${l.detail || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [logs, levelFilter, moduleFilter, query]);
+  }, [logs, levelFilter, effectiveModule, query]);
 
   const feedScroll = useAutoScroll(filtered[filtered.length - 1]?.id ?? '', open);
 
@@ -57,6 +58,7 @@ export function LogsModal({ open, logs, onClose, onNotify }: Props) {
   const handleClear = async () => {
     try {
       await api.clearLogs();
+      setModuleFilter('全部');
       onNotify('info', '日志已清空');
     } catch (e) {
       onNotify('error', (e as Error).message);
@@ -145,7 +147,7 @@ export function LogsModal({ open, logs, onClose, onNotify }: Props) {
                 key={m}
                 onClick={() => setModuleFilter(m)}
                 className={`rounded px-2 py-0.5 text-[11px] border transition ${
-                  moduleFilter === m
+                  effectiveModule === m
                     ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200 font-medium'
                     : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
                 }`}

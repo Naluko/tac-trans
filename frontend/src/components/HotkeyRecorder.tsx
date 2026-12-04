@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Keyboard, X } from 'lucide-react';
 import { api } from '../api';
 import { formatHotkey } from '../utils/hotkey';
@@ -9,6 +9,8 @@ interface Props {
   colorClass?: string;
   singleKeyOnly?: boolean;
   placeholder?: string;
+  isRecording?: boolean;
+  onRecordingChange?: (recording: boolean) => void;
 }
 
 const MODIFIER_KEYS = new Set(['Control', 'Alt', 'Shift', 'Meta', 'AltGraph']);
@@ -45,6 +47,8 @@ const CODE_MAP: Record<string, string> = {
 function mapEventKey(e: KeyboardEvent): string | null {
   if (MODIFIER_KEYS.has(e.key)) return null;
   const code = e.code || '';
+  // '+' 为组合键分隔符，过滤小键盘加号及字面 '+' 避免解析冲突。
+  if (code === 'NumpadAdd' || e.key === '+') return null;
 
   if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) {
     return `<${code.toLowerCase()}>`;
@@ -73,15 +77,37 @@ export function HotkeyRecorder({
   colorClass = 'text-cyan-300',
   singleKeyOnly = false,
   placeholder,
+  isRecording,
+  onRecordingChange,
 }: Props) {
-  const [recording, setRecording] = useState(false);
+  const [internalRecording, setInternalRecording] = useState(false);
+  const recording = isRecording ?? internalRecording;
   const [heldMods, setHeldMods] = useState<string[]>([]);
+  const onChangeRef = useRef(onChange);
+  const onRecordingChangeRef = useRef(onRecordingChange);
+  onChangeRef.current = onChange;
+  onRecordingChangeRef.current = onRecordingChange;
+
+  const setRecording = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(recording) : next;
+    if (isRecording === undefined) {
+      setInternalRecording(resolved);
+    }
+    onRecordingChangeRef.current?.(resolved);
+  };
 
   useEffect(() => {
     if (!recording) return;
 
     // Pause backend global hotkeys so pressing an existing binding won't fire its action
     api.pauseHotkeys().catch(() => {});
+
+    const stopRecording = () => {
+      if (isRecording === undefined) {
+        setInternalRecording(false);
+      }
+      onRecordingChangeRef.current?.(false);
+    };
 
     const getMods = (e: KeyboardEvent) => {
       if (singleKeyOnly) return [];
@@ -97,12 +123,12 @@ export function HotkeyRecorder({
       e.stopPropagation();
 
       if (e.key === 'Escape') {
-        setRecording(false);
+        stopRecording();
         return;
       }
       if (e.key === 'Backspace' && !e.ctrlKey && !e.altKey && !e.shiftKey) {
-        onChange('');
-        setRecording(false);
+        onChangeRef.current('');
+        stopRecording();
         return;
       }
 
@@ -113,8 +139,8 @@ export function HotkeyRecorder({
       if (!mainKey) return;
 
       const finalVal = singleKeyOnly ? mainKey.replace(/[<>]/g, '') : [...mods, mainKey].join('+');
-      onChange(finalVal);
-      setRecording(false);
+      onChangeRef.current(finalVal);
+      stopRecording();
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
@@ -122,7 +148,7 @@ export function HotkeyRecorder({
     };
 
     const onBlur = () => {
-      setRecording(false);
+      stopRecording();
     };
 
     window.addEventListener('keydown', onKeyDown, true);
@@ -136,7 +162,7 @@ export function HotkeyRecorder({
       setHeldMods([]);
       api.resumeHotkeys().catch(() => {});
     };
-  }, [recording, onChange, singleKeyOnly]);
+  }, [recording, singleKeyOnly, isRecording]);
 
   const previewText =
     heldMods.length > 0

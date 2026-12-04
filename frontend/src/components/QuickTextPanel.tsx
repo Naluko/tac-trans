@@ -136,7 +136,7 @@ export const QuickTextPanel = memo(function QuickTextPanel({ config, gameQuickPh
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
               e.preventDefault();
               handleTranslate(e.ctrlKey);
             }

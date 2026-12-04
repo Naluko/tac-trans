@@ -225,17 +225,19 @@ export function useTacTransSocket(callbacks: HookCallbacks) {
       if (disposed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${proto}//${window.location.host}/ws`;
-      ws = token ? new WebSocket(wsUrl, [`tactrans.${token}`]) : new WebSocket(wsUrl);
-      ws.onopen = () => {
+      const currentWs = token ? new WebSocket(wsUrl, [`tactrans.${token}`]) : new WebSocket(wsUrl);
+      ws = currentWs;
+      currentWs.onopen = () => {
+        if (disposed || ws !== currentWs) return;
         dispatch({ type: 'WS_CONNECTED', connected: true });
         if (hasConnectedOnce) {
           cbRef.current.onReconnected?.();
         }
         hasConnectedOnce = true;
       };
-      ws.onclose = (ev) => {
+      currentWs.onclose = (ev) => {
+        if (disposed || ws !== currentWs) return;
         dispatch({ type: 'WS_CONNECTED', connected: false });
-        if (disposed) return;
         if (ev.code === 4401) {
           timer = window.setTimeout(() => window.location.reload(), 600);
           return;
@@ -244,8 +246,11 @@ export function useTacTransSocket(callbacks: HookCallbacks) {
           void connect();
         }, 2000);
       };
-      ws.onerror = () => ws?.close();
-      ws.onmessage = (ev) => {
+      currentWs.onerror = () => {
+        if (ws === currentWs) currentWs.close();
+      };
+      currentWs.onmessage = (ev) => {
+        if (disposed || ws !== currentWs) return;
         try {
           const msg = JSON.parse(ev.data);
           const p = msg.payload || {};
@@ -351,7 +356,14 @@ export function useTacTransSocket(callbacks: HookCallbacks) {
     return () => {
       disposed = true;
       if (timer) window.clearTimeout(timer);
-      ws?.close();
+      if (ws) {
+        ws.onopen = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.onmessage = null;
+        ws.close();
+        ws = null;
+      }
     };
   }, []);
 

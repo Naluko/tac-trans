@@ -24,6 +24,13 @@ import { SettingsModal } from './components/SettingsModal';
 import { TeammatePanel } from './components/TeammatePanel';
 import { useTacTransSocket } from './hooks/useTacTransSocket';
 import type { AppConfig, BootstrapData, ToastMessage } from './types';
+
+function hasAnyVaultKey(cfg: AppConfig): boolean {
+  if (cfg.api.api_key?.trim()) return true;
+  if (cfg.voice_out.fish_tts_api_key?.trim()) return true;
+  const providers = cfg.api.providers || {};
+  return Object.values(providers).some((cred) => Boolean(cred?.api_key?.trim()));
+}
 import { formatHotkey } from './utils/hotkey';
 
 type PanelKey = 'p1' | 'p2' | 'p3' | 'p4';
@@ -42,7 +49,7 @@ export function App() {
 
   // Modals
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'api' | 'audio' | 'game'>('api');
+  const [settingsTab, setSettingsTab] = useState<'api' | 'audio' | 'game' | 'env'>('api');
   const [logsOpen, setLogsOpen] = useState(false);
 
   // Floating single-panel overlay state
@@ -128,6 +135,7 @@ export function App() {
   useEffect(() => {
     if (!overlayMode) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.isComposing) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === '1') setActivePanel('p1');
@@ -139,13 +147,13 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [overlayMode]);
 
-  const handleConfigChange = useCallback((cfg: AppConfig) => {
+  const handleConfigChange = useCallback((cfg: AppConfig, status?: BootstrapData['status']) => {
     setBoot((prev) =>
       prev
         ? {
             ...prev,
             config: cfg,
-            status: { ...prev.status, has_api_key: Boolean(cfg.api.api_key.trim()) },
+            status: status ?? { ...prev.status, has_api_key: hasAnyVaultKey(cfg) },
           }
         : prev
     );
@@ -164,7 +172,7 @@ export function App() {
   const handleGameProfileSwitch = async (profileId: string) => {
     try {
       const res = await api.updateConfig({ game_profile: profileId });
-      handleConfigChange(res.config);
+      handleConfigChange(res.config, res.status);
       notify('info', `已切换游戏词库：${boot?.game_profiles[profileId]?.name || profileId}`);
     } catch (e) {
       notify('error', (e as Error).message);
@@ -174,7 +182,7 @@ export function App() {
   const handleTargetLangSwitch = async (lang: 'en' | 'ru') => {
     try {
       const res = await api.updateConfig({ target_language: lang });
-      handleConfigChange(res.config);
+      handleConfigChange(res.config, res.status);
       notify('success', lang === 'ru' ? '已切换输出语言：俄语 (RU)' : '已切换输出语言：英语 (EN)');
     } catch (e) {
       notify('error', (e as Error).message);
@@ -318,7 +326,7 @@ export function App() {
     );
   }
 
-  const hasApiKey = boot.status.has_api_key || Boolean(boot.config.api.api_key.trim());
+  const hasApiKey = boot.status.has_api_key || hasAnyVaultKey(boot.config);
 
   const renderPanel = (key: PanelKey) => {
     switch (key) {
@@ -687,6 +695,9 @@ export function App() {
           doubaoTtsVoicesV3={boot.doubao_tts_voices_v3 ?? []}
           doubaoTtsVoicesV2={boot.doubao_tts_voices_v2 ?? boot.doubao_tts_voices ?? []}
           doubaoTtsResources={boot.doubao_tts_resources ?? []}
+          fishTtsModels={boot.fish_tts_models ?? []}
+          fishTtsVoicesEn={boot.fish_tts_voices_en ?? []}
+          fishTtsVoicesRu={boot.fish_tts_voices_ru ?? []}
           loopbackDevices={boot.loopback_devices}
           ioDevices={boot.io_devices}
           onClose={() => setSettingsOpen(false)}

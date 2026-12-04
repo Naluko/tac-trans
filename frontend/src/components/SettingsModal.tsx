@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { Cpu, Gamepad2, Headphones, Loader2, Save, X } from 'lucide-react';
+import { Activity, Cpu, Gamepad2, Headphones, Loader2, Save, X } from 'lucide-react';
 import { api } from '../api';
 import type {
   AppConfig,
   AudioIoDevice,
+  BootstrapData,
   ComboPreset,
   GameProfile,
   LoopbackDevice,
@@ -12,11 +13,12 @@ import type {
 } from '../types';
 import { ApiTab, type ModelSubTab } from './settings/ApiTab';
 import { AudioTab } from './settings/AudioTab';
+import { EnvCheckTab } from './settings/EnvCheckTab';
 import { GameHotkeyTab } from './settings/GameHotkeyTab';
 
 interface Props {
   open: boolean;
-  initialTab?: 'api' | 'audio' | 'game';
+  initialTab?: 'api' | 'audio' | 'game' | 'env';
   config: AppConfig;
   presets: Record<string, ProviderPreset>;
   comboPresets: ComboPreset[];
@@ -27,10 +29,13 @@ interface Props {
   doubaoTtsVoicesV3: TtsVoice[];
   doubaoTtsVoicesV2: TtsVoice[];
   doubaoTtsResources: TtsVoice[];
+  fishTtsModels?: TtsVoice[];
+  fishTtsVoicesEn?: TtsVoice[];
+  fishTtsVoicesRu?: TtsVoice[];
   loopbackDevices: LoopbackDevice[];
   ioDevices: { inputs: AudioIoDevice[]; outputs: AudioIoDevice[] };
   onClose: () => void;
-  onSaved: (cfg: AppConfig) => void;
+  onSaved: (cfg: AppConfig, status?: BootstrapData['status']) => void;
   onDevicesRefresh: () => void;
   onNotify: (level: 'info' | 'success' | 'warn' | 'error', msg: string) => void;
 }
@@ -50,6 +55,28 @@ function normalizeDraftProviders(cfg: AppConfig): AppConfig {
   return cloned;
 }
 
+type SecretOwner = { api_key?: string; fish_tts_api_key?: string };
+
+function visitSecretFields(
+  cfg: AppConfig,
+  visit: (slot: string, owner: SecretOwner, field: keyof SecretOwner) => void,
+) {
+  visit('api', cfg.api, 'api_key');
+  for (const [pid, credential] of Object.entries(cfg.api.providers || {})) {
+    visit(`provider:${pid}`, credential, 'api_key');
+  }
+  for (const slot of ['llm_override', 'vlm_override', 'stt_override'] as const) {
+    if (cfg.api[slot]) visit(slot, cfg.api[slot], 'api_key');
+  }
+  visit('fish', cfg.voice_out, 'fish_tts_api_key');
+}
+
+function secretValues(cfg: AppConfig) {
+  const values = new Map<string, string>();
+  visitSecretFields(cfg, (slot, owner, field) => values.set(slot, owner[field] || ''));
+  return values;
+}
+
 export function SettingsModal({
   open,
   initialTab = 'api',
@@ -63,6 +90,9 @@ export function SettingsModal({
   doubaoTtsVoicesV3,
   doubaoTtsVoicesV2,
   doubaoTtsResources,
+  fishTtsModels = [],
+  fishTtsVoicesEn = [],
+  fishTtsVoicesRu = [],
   loopbackDevices,
   ioDevices,
   onClose,
@@ -70,31 +100,33 @@ export function SettingsModal({
   onDevicesRefresh,
   onNotify,
 }: Props) {
-  const [tab, setTab] = useState<'api' | 'audio' | 'game'>(initialTab);
+  const [tab, setTab] = useState<'api' | 'audio' | 'game' | 'env'>(initialTab);
   const [modelSubTab, setModelSubTab] = useState<ModelSubTab>('presets');
   const [draft, setDraft] = useState<AppConfig>(() => normalizeDraftProviders(config));
   const [saving, setSaving] = useState(false);
-  const [testingProvider, setTestingProvider] = useState<string | null>(null);
+  const [testingProviders, setTestingProviders] = useState<Record<string, boolean>>({});
   const [testingStt, setTestingStt] = useState(false);
   const [testingTts, setTestingTts] = useState(false);
+  const initialKeys = useRef(new Map<string, string>());
+  const editedKeys = useRef(new Set<string>());
   const prevOpenRef = useRef(false);
 
   useEffect(() => {
     if (open && !prevOpenRef.current) {
       setTab(initialTab);
       setModelSubTab('presets');
-      setDraft(normalizeDraftProviders(config));
+      const initial = normalizeDraftProviders(config);
+      initialKeys.current = secretValues(initial);
+      editedKeys.current.clear();
+      setDraft(initial);
     }
     prevOpenRef.current = open;
   }, [open, initialTab, config]);
 
   if (!open) return null;
 
-  const hasDraftKey = (cfg: AppConfig, pid: string): boolean => {
-    if (Boolean(cfg.api.providers?.[pid]?.api_key?.trim())) return true;
-    if (pid === 'doubao_speech' && Boolean(cfg.voice_out.doubao_tts_access_key?.trim())) return true;
-    return false;
-  };
+  const hasDraftKey = (cfg: AppConfig, pid: string): boolean =>
+    Boolean(cfg.api.providers?.[pid]?.api_key?.trim());
 
   const applyPreset = (key: string) => {
     const p = presets[key];
@@ -185,11 +217,27 @@ export function SettingsModal({
     onNotify('success', `已套用方案「${combo.name}」，点击底部「保存配置」立即生效`);
   };
 
+  const changeDraft = (next: AppConfig) => {
+    // 记录编辑后又删空的操作，使它与从未编辑的空输入框可区分。
+    const before = secretValues(draft);
+    visitSecretFields(next, (slot, owner, field) => {
+      if ((owner[field] || '') !== (before.get(slot) || '')) editedKeys.current.add(slot);
+    });
+    setDraft(next);
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
-      const res = await api.updateConfig(draft as unknown as Record<string, unknown>);
-      onSaved(res.config);
+      const payload = structuredClone(draft);
+      visitSecretFields(payload, (slot, owner, field) => {
+        // 解密失败也会显示空串；只省略未动过的空字段，避免删除受保护的磁盘密文。
+        if (!owner[field] && !initialKeys.current.get(slot) && !editedKeys.current.has(slot)) {
+          delete owner[field];
+        }
+      });
+      const res = await api.updateConfig(payload as unknown as Record<string, unknown>);
+      onSaved(res.config, res.status);
       onNotify('success', '配置已保存并立即生效');
       onClose();
     } catch (e) {
@@ -208,7 +256,7 @@ export function SettingsModal({
       onNotify('info', '火山豆包语音专供 ASR/TTS，请前往「语音识别设置」或「语音合成设置」直接测试');
       return;
     }
-    setTestingProvider(providerId);
+    setTestingProviders((prev) => ({ ...prev, [providerId]: true }));
     try {
       const cred = draft.api.providers?.[providerId];
       const presetMeta = presets[providerId];
@@ -228,52 +276,41 @@ export function SettingsModal({
     } catch (e) {
       onNotify('error', (e as Error).message);
     } finally {
-      setTestingProvider(null);
+      setTestingProviders((prev) => {
+        const next = { ...prev };
+        delete next[providerId];
+        return next;
+      });
     }
+  };
+
+  const sttTestDraft = (): Parameters<typeof api.testStt>[0] => {
+    // 常规与覆盖测试共用保存快照：明确清空不能被顶层密钥或旧镜像回填。
+    const { preset, base_url, api_key, stt_provider, stt_model, stt_mode, stt_override, providers } = draft.api;
+    return {
+      override_draft: {
+        api: {
+          preset,
+          base_url,
+          api_key,
+          stt_provider,
+          stt_model,
+          stt_mode,
+          stt_override,
+          providers: Object.fromEntries(
+            Object.entries(providers || {}).filter(
+              ([id]) => id === stt_provider || id === preset || id === 'doubao_speech'
+            )
+          ),
+        },
+      },
+    };
   };
 
   const handleTestStt = async () => {
     setTestingStt(true);
     try {
-      const sttProv = draft.api.stt_provider || draft.api.preset || 'deepseek';
-      const cred = draft.api.providers?.[sttProv];
-      const presetMeta = presets[sttProv];
-      const inferMode = (
-        pid: string,
-        mid: string
-      ): 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions' => {
-        const low = (mid || '').toLowerCase();
-        if (pid === 'doubao_speech') return 'doubao_asr';
-        if (pid === 'deepseek') return 'deepseek_asr';
-        const matched = presets[pid]?.recommended_stt?.find((o) => o.model === mid);
-        if (matched) return matched.mode;
-        if (
-          pid === 'dashscope' ||
-          pid === 'gemini' ||
-          low.includes('omni') ||
-          low.includes('gemini-') ||
-          low.includes('gpt-4o-audio')
-        ) {
-          return 'chat_audio';
-        }
-        return 'transcriptions';
-      };
-      const effMode = inferMode(sttProv, draft.api.stt_model);
-      const isDoubao = sttProv === 'doubao_speech' || effMode === 'doubao_asr';
-      const testRes = await api.testStt({
-        provider: sttProv,
-        base_url: cred?.base_url || presetMeta?.base_url || draft.api.base_url,
-        api_key:
-          cred?.api_key ||
-          (isDoubao ? draft.voice_out.doubao_tts_access_key : '') ||
-          (sttProv === draft.api.preset ? draft.api.api_key : ''),
-        app_id: isDoubao ? cred?.app_id ?? draft.voice_out.doubao_tts_app_id : cred?.app_id,
-        auth_mode: isDoubao
-          ? cred?.auth_mode || draft.voice_out.doubao_tts_auth_mode || 'api_key'
-          : undefined,
-        stt_mode: effMode,
-        model: draft.api.stt_model,
-      });
+      const testRes = await api.testStt(sttTestDraft());
       onNotify('success', `语音识别连通正常！模型 ${testRes.model}，延迟 ${testRes.latency_ms}ms`);
     } catch (e) {
       onNotify('error', (e as Error).message);
@@ -290,17 +327,21 @@ export function SettingsModal({
           ? 'Вражеский танк у башни! Нужен РПГ!'
           : 'Two enemies B door, one is lit! Rotate fast!';
       const dsCred = draft.api.providers?.doubao_speech;
+      const deepseekCred = draft.api.providers?.deepseek;
+      const deepseekFallbackUrl =
+        draft.api.preset === 'deepseek' ? draft.api.base_url || '' : '';
+      const deepseekFallbackKey =
+        draft.api.preset === 'deepseek' ? draft.api.api_key || '' : '';
       await api.speakTarget(sample, '试听测试', {
         source: 'preview',
         tts_overrides: {
           target_language: draft.target_language,
           ...draft.voice_out,
-          doubao_tts_auth_mode:
-            draft.voice_out.doubao_tts_auth_mode || dsCred?.auth_mode || 'api_key',
-          doubao_tts_app_id:
-            draft.voice_out.doubao_tts_app_id || dsCred?.app_id || '',
-          doubao_tts_access_key:
-            draft.voice_out.doubao_tts_access_key || dsCred?.api_key || '',
+          fish_tts_base_url: draft.voice_out.fish_tts_base_url ?? '',
+          deepseek_tts_base_url: deepseekCred?.base_url ?? deepseekFallbackUrl,
+          deepseek_tts_api_key: deepseekCred?.api_key || deepseekFallbackKey,
+          doubao_tts_base_url: dsCred?.base_url ?? '',
+          doubao_tts_access_key: dsCred?.api_key || '',
         },
       });
       onNotify('success', `已发送${draft.target_language === 'ru' ? '俄语' : '英语'}试听语音`);
@@ -325,8 +366,8 @@ export function SettingsModal({
           </button>
         </div>
 
-        {/* Top-Level 3 Tabs */}
-        <div className="flex gap-1 px-5 pt-3 border-b border-slate-800 bg-slate-950/30">
+        {/* Top-Level 4 Tabs */}
+        <div className="flex flex-wrap gap-1 px-5 pt-3 border-b border-slate-800 bg-slate-950/30">
           <button
             onClick={() => setTab('api')}
             className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition ${
@@ -360,6 +401,17 @@ export function SettingsModal({
             <Gamepad2 className="h-3.5 w-3.5" />
             游戏词库与热键
           </button>
+          <button
+            onClick={() => setTab('env')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition ${
+              tab === 'env'
+                ? 'border-sky-400 text-sky-300 bg-slate-900'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            环境检查
+          </button>
         </div>
 
         {/* Body */}
@@ -377,10 +429,13 @@ export function SettingsModal({
               doubaoTtsVoicesV3={doubaoTtsVoicesV3}
               doubaoTtsVoicesV2={doubaoTtsVoicesV2}
               doubaoTtsResources={doubaoTtsResources}
-              testingProvider={testingProvider}
+              fishTtsModels={fishTtsModels}
+              fishTtsVoicesEn={fishTtsVoicesEn}
+              fishTtsVoicesRu={fishTtsVoicesRu}
+              testingProviders={testingProviders}
               testingStt={testingStt}
               testingTts={testingTts}
-              onChange={setDraft}
+              onChange={changeDraft}
               onApplyPreset={applyPreset}
               onApplyCombo={applyCombo}
               onTestProvider={handleTestProvider}
@@ -393,7 +448,7 @@ export function SettingsModal({
               draft={draft}
               loopbackDevices={loopbackDevices}
               ioDevices={ioDevices}
-              onChange={setDraft}
+              onChange={changeDraft}
               onDevicesRefresh={onDevicesRefresh}
               onOpenTtsSettings={() => {
                 setTab('api');
@@ -405,7 +460,18 @@ export function SettingsModal({
             <GameHotkeyTab
               draft={draft}
               gameProfiles={gameProfiles}
-              onChange={setDraft}
+              onChange={changeDraft}
+            />
+          )}
+          {tab === 'env' && (
+            <EnvCheckTab
+              onNavigate={(targetTab, subTab) => {
+                setTab(targetTab);
+                if (targetTab === 'api' && subTab) {
+                  setModelSubTab(subTab);
+                }
+              }}
+              onNotify={onNotify}
             />
           )}
         </div>

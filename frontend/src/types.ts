@@ -13,7 +13,6 @@ export interface ProviderPreset {
   vlm_model: string;
   stt_mode: 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions';
   stt_model: string;
-  requires_app_id?: boolean;
   supports_llm?: boolean;
   supports_vlm?: boolean;
   supports_stt?: boolean;
@@ -28,8 +27,6 @@ export interface ProviderPreset {
 export interface ProviderCredential {
   base_url: string;
   api_key: string;
-  app_id?: string;
-  auth_mode?: 'api_key' | 'legacy_app';
 }
 
 export interface ComboPreset {
@@ -44,7 +41,7 @@ export interface ComboPreset {
   stt_provider: string;
   stt_mode: 'deepseek_asr' | 'doubao_asr' | 'chat_audio' | 'transcriptions';
   stt_model: string;
-  tts_engine: 'deepseek_tts' | 'doubao_tts' | 'edge_tts';
+  tts_engine: 'deepseek_tts' | 'doubao_tts' | 'fish_tts' | 'edge_tts';
   ocr_engine: 'local_ocr' | 'vlm';
 }
 
@@ -138,11 +135,8 @@ export interface AppConfig {
     monitor_device_index: number | null;
     monitor_device_name: string;
     enable_local_monitor: boolean;
-    tts_engine: 'deepseek_tts' | 'doubao_tts' | 'edge_tts';
+    tts_engine: 'deepseek_tts' | 'doubao_tts' | 'fish_tts' | 'edge_tts';
     deepseek_tts_voice: 'tide' | 'stella';
-    doubao_tts_auth_mode?: 'api_key' | 'legacy_app';
-    doubao_tts_app_id: string;
-    doubao_tts_access_key: string;
     doubao_tts_resource_id: string;
     doubao_tts_voice: string;
     doubao_tts_voice_ru: string;
@@ -151,6 +145,20 @@ export interface AppConfig {
     doubao_tts_speech_rate: number;
     doubao_tts_loudness_rate: number;
     doubao_tts_pitch: number;
+    fish_tts_base_url: string;
+    fish_tts_api_key: string;
+    fish_tts_model: string;
+    fish_tts_reference_id: string;
+    fish_tts_reference_id_ru: string;
+    fish_tts_emotion: string;
+    fish_tts_speed: number;
+    fish_tts_volume: number;
+    fish_tts_temperature: number;
+    fish_tts_top_p: number;
+    fish_tts_latency: 'balanced' | 'normal';
+    fish_tts_chunk_length: number;
+    fish_tts_normalize: boolean;
+    fish_tts_mp3_bitrate: 64 | 128 | 192;
     tts_voice: string;
     tts_voice_ru: string;
     tts_rate: string;
@@ -244,6 +252,9 @@ export interface BootstrapData {
   doubao_tts_voices_v3?: TtsVoice[];
   doubao_tts_voices_v2?: TtsVoice[];
   doubao_tts_resources?: TtsVoice[];
+  fish_tts_models?: TtsVoice[];
+  fish_tts_voices_en?: TtsVoice[];
+  fish_tts_voices_ru?: TtsVoice[];
   logs: LogEntry[];
   status: {
     ocr_monitoring: boolean;
@@ -314,4 +325,44 @@ export interface ToastMessage {
   id: string;
   level: 'info' | 'success' | 'warn' | 'error';
   message: string;
+}
+
+export interface EnvCheckItem {
+  id: string;
+  name: string;
+  status: 'ok' | 'warn' | 'error';
+  summary: string;
+  detail: string;
+  action_hint?: string | null;
+  action_tab?: 'api' | 'audio' | 'game' | null;
+  action_subtab?: 'presets' | 'keys' | 'llm' | 'vlm' | 'stt' | 'tts' | null;
+  action_url?: string | null;
+  latency_ms?: number | null;
+}
+
+export interface EnvCheckGroup {
+  id: string;
+  title: string;
+  items: EnvCheckItem[];
+}
+
+export interface EnvCheckReport {
+  checked_at: string;
+  network_checked: boolean;
+  summary: {
+    ok: number;
+    warn: number;
+    error: number;
+    total: number;
+  };
+  system: {
+    os: string;
+    python: string;
+    runtime_mode: string;
+    auth_mode: string;
+    data_dir: string;
+    log_dir: string;
+    proxy_summary: string;
+  };
+  groups: EnvCheckGroup[];
 }
