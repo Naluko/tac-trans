@@ -31,24 +31,24 @@
   - 通过 **Windows WASAPI Loopback** 旁路捕获耳机或 **SteelSeries Sonar - Chat** 专用语音通道，内置 **WASAPI 活跃进程通道探测器**，一键识别游戏与语音软件正在哪个设备上发声。
   - 专为「枪声 / 脚步 / 远场 3D 语音同轨混音」打造 **旁路增强管线**：**7.1 智能降混（自动剔除 LFE 低音炮）→ Pre-AGC 远场拉升 → DeepFilterNet3 旁路人声降噪 → Post-AGC → Silero AI 人声检测**；所有处理仅作用于内部识别副本，**100% 不影响你耳机里的游戏原声与脚步定位**。
 - **P3 我说中文 → 英/俄语语音发给队友（虚拟麦克风）**
-  - **按住说话、松开发送（Hold-to-Talk）**：按住全局快捷键（或鼠标长按面板按键）直接说中文，松开瞬间自动转译为简短地道的 FPS 语音报点英语或俄语，支持 **DeepSeek 官方国内直连 TTS**（稳定同一人声）、**火山豆包语音 TTS 3.0 / 2.0**（拟真多语种与声音复刻音色，支持语言/相似度/语速/音量/声调细调）或免费 **Edge-TTS**（16 种英文 / 2 种俄语音色）合成语音，经 **FFT 无混叠重采样** 输出到 **VB-Cable 虚拟麦克风**（支持同步在耳机小声回放确认）。
-  - 支持 **双频道语音绑定**（如 WARDOGS 的小队麦 `K` / 公麦 `L`），可配两套独立按住说快捷键并在播报时可选自动按住对应游戏开麦键。
+  - **按住说话、松开发送（Hold-to-Talk）**：按住全局快捷键（或鼠标长按面板按键）直接说中文，松开瞬间自动转译为简短地道的 FPS 语音报点英语或俄语，支持 **DeepSeek 官方国内直连 TTS**（稳定同一人声）、**火山豆包语音 TTS 3.0 / 2.0**（流式合成、拟真多语种与声音复刻音色，支持语言/相似度/语速/音量/声调细调）、**Fish Audio TTS**（`s3-pro-free` 等多模型、英/俄独立音色与自定义 `reference_id`、情绪标签与韵律细调）或免费 **Edge-TTS**（16 种英文 / 2 种俄语音色）合成语音，经 **FFT 无混叠重采样** 输出到 **VB-Cable 虚拟麦克风**（支持同步在耳机小声回放确认）。
+  - 支持 **双频道语音绑定**（如 WARDOGS 的小队麦 `K` / 公麦 `L`），支持连续按住说自动顺序排队不丢单，并在开麦前预检虚拟麦可用性——设备被禁用或断开时直接中断提示，不会误触游戏开麦键或回退外放。
 - **P4 快捷文字中译英/俄 & 战术短语墙**
   - 输入中文按 `Enter` 自动翻译并写入剪贴板（游戏内 `Ctrl+V` 安全发送），`Ctrl+Enter` 翻译并直接语音播报（界面直观标注当前播报目标频道）；支持全局热键剪贴板双向互译。
   - 内置 **WARDOGS（26 条英/俄双语独立短语，无歧义拆分）** 与通用 FPS 快捷短语墙，点击复制、点小喇叭直接虚拟麦发声。
 
 ### 桌面体验与安全设计
 - **原生无边框 WebView2 桌面客户端**：自带专属桌面窗口与任务栏图标，支持四宫格控制台与 **单页置顶无边框悬浮窗** 一键切换；支持八向自由拖拽缩放与透明度调节（55%–100%），并可用游戏内全局快捷键（默认 ``Alt + ` ``）循环切换 `P1 → P2 → P3 → P4`。
-- **多厂商独立密钥池 & 4 套实战混搭方案**：内置 **DeepSeek**、**硅基流动 (SiliconFlow)**、**阿里云百炼 (DashScope)**、**火山方舟 (豆包 Ark)**、**火山豆包语音 (OpenSpeech，专供流式 ASR 2.0 一句话识别 + 说话人分离 & TTS 3.0/2.0)**、**智谱 BigModel (GLM)**、**MiniMax**、**Google Gemini** 与自定义 OpenAI 兼容接口共 9 组独立密钥池，互不覆盖；提供「性价比最高 / 花费最少 / 省心一站式 / 性能最好」4 套混搭推荐与未配齐 Key 弹窗拦截引导。
-- **本地加密与实时日志**：所有 API Key 使用 **Windows DPAPI (`CryptProtectData`)** 绑定当前 Windows 用户加密保存在本地 `data/config.json`；内置实时运行日志弹窗，方便随时排查延迟与报错。
+- **多厂商独立密钥池 & 4 套实战混搭方案**：内置 **DeepSeek**、**硅基流动 (SiliconFlow)**、**阿里云百炼 (DashScope)**、**火山方舟 (豆包 Ark)**、**火山豆包语音 (OpenSpeech，支持新版 `X-Api-Key`，专供流式 ASR 2.0 一句话识别 + 说话人分离 & 流式 TTS 3.0/2.0)**、**智谱 BigModel (GLM)**、**MiniMax**、**Google Gemini**、自定义 OpenAI 兼容接口（9 组主密钥池）以及独立的 **Fish Audio TTS** 密钥，互不覆盖；提供「性价比最高 / 花费最少 / 省心一站式 / 性能最好」4 套混搭推荐与未配齐 Key 弹窗拦截引导。
+- **本地加密、一键环境检查与滚动日志**：所有 API Key 使用 **Windows DPAPI (`CryptProtectData`)** 绑定当前 Windows 用户加密保存在本地 `data/config.json`；内置 **「设置 → 环境检查」** 只读免计费体检页（自动检测本地 OCR/VAD/降噪模型、显示器、WASAPI/虚拟麦、必需 API Key 与国内接口代理/Fake-IP 异常并支持一键复制脱敏诊断报告），以及实时日志弹窗与本地滚动日志文件 `data/logs/tactrans.log`。
 
 ---
 
 ## 环境要求
 
 - **操作系统**：Windows 10 / Windows 11（64 位，系统自带 Microsoft Edge WebView2）
-- **Python 包管理器**：[`uv`](https://docs.astral.sh/uv/getting-started/installation/)（会自动管理 Python 3.11+ 与虚拟环境）
-- **Node.js**：Node.js 18+（推荐安装 `pnpm`，若未安装会自动回退使用 `npm`）
+- **Python 包管理器**：[`uv`](https://docs.astral.sh/uv/getting-started/installation/)（自动管理 Python 3.11+ 与虚拟环境）
+- **Node.js**：Node.js 22+（推荐 `pnpm 9`，未安装时 `start.ps1` 会自动回退使用 `npm`）
 - **可选（用于 P3 让队友听见你的语音）**：免费虚拟声卡 [VB-Cable](https://vb-audio.com/Cable/)
 
 ---
@@ -90,7 +90,7 @@ cd tac-trans
 # 修改前端代码后一键重新编译并重启
 .\restart.ps1 -Build
 
-# 开发者热更新模式（前端 Vite :5173 + 后端 Uvicorn --reload :18765）
+# 开发者热更新模式（前端 Vite :5173 + 后端 Uvicorn --reload :18765，仅限本机调试）
 .\start.ps1 -Dev
 ```
 
@@ -107,8 +107,9 @@ cd tac-trans
     - **省心一站式（单 Key 不折腾）**：仅需 1 个 DeepSeek Key 跑通全部四大功能（工作日 18:00–09:00 及周末/节假日 5 折）；
     - **性能最好（强抗噪 / 重口音顶配）**：DeepSeek 文本/TTS + 阿里云百炼 `qwen-omni-turbo` 全模态一步听译 + `qwen-vl-flash` 极速看图；
   - 以及各厂商**单厂商预设**。若当前方案所需厂商尚未填完 API Key，系统会**弹窗拦截并高亮提示待填写厂商**，一键跳去填写。
-- **API Key 管理**：集中管理 **DeepSeek、硅基流动、阿里云百炼、火山方舟、火山豆包语音 (OpenSpeech)、智谱 BigModel、MiniMax、Google Gemini、自定义接口** 共 9 组密钥与 Base URL，各自独立 DPAPI 加密保存、互不影响，支持直达各平台控制台与单独点击 **「测试连通」**。
-- **分模块独立设置**：可在 **文本模型设置**、**视觉模型设置**（支持发送测试图实测视觉能力）、**语音识别设置**（自动按厂商匹配识别协议，支持豆包流式 2.0 一句话识别与说话人分离，内置「测试识别模型」按钮）、**语音合成设置**（DeepSeek 官方 TTS / 火山豆包语音 TTS 3.0 & 2.0 / 免费 Edge-TTS）中按模块自由混搭。
+- **API Key 管理**：集中管理 **DeepSeek、硅基流动、阿里云百炼、火山方舟、火山豆包语音 (OpenSpeech，支持新版 `X-Api-Key`)、智谱 BigModel、MiniMax、Google Gemini、自定义接口** 共 9 组主密钥与 Base URL，各自独立 DPAPI 加密保存、互不影响，支持直达各平台控制台与单独点击 **「测试连通」**；**Fish Audio TTS** 在语音合成页独立配置与加密保存 API Key。
+- **分模块独立设置**：可在 **文本模型设置**、**视觉模型设置**（支持发送测试图实测视觉能力）、**语音识别设置**（自动按厂商匹配识别协议，支持豆包流式 2.0 一句话识别与说话人分离，内置「测试识别模型」按钮）、**语音合成设置**（DeepSeek 官方 TTS / 火山豆包语音 TTS 3.0 & 2.0 / Fish Audio TTS / 免费 Edge-TTS，支持在线试听）中按模块自由混搭。
+- **环境检查（「设置 → 环境检查」）**：零费用只读体检，支持一键检查本地 OCR / VAD / 降噪模型、显示器枚举、WASAPI 音频与虚拟麦预检、已启用模块所需 API Key 与 DPAPI 密钥库状态，以及当前已启用云端服务商的 TCP/TLS 连通性（自动识别 TUN 代理 Fake-IP 误分流国内接口）并支持复制脱敏诊断报告。
 
 ### 第二步：配置音频与虚拟麦克风（用于 P2 / P3）
 1. **听懂队友语音（P2 防枪声与通道探测）**
@@ -122,7 +123,7 @@ cd tac-trans
    - 在 TacTrans「设置 → 音频与虚拟麦克风」中：
      - **我的真实麦克风**：选择你的真实麦克风（仅展示去重后的 Windows WASAPI 设备）；
      - **虚拟麦克风输出**：选择 `CABLE Input (VB-Audio Virtual Cable)`；
-     - **TTS 语音合成引擎**：可在「设置 → 模型设置 → 语音合成设置」（或音频页右上角快捷跳转）中选用 `DeepSeek 官方 TTS`、`火山豆包语音 TTS 3.0 / 2.0`（支持复刻音色与多参数调节）或免费 `Edge-TTS`。
+     - **TTS 语音合成引擎**：可在「设置 → 模型设置 → 语音合成设置」（或音频页右上角快捷跳转）中选用 `DeepSeek 官方 TTS`、`火山豆包语音 TTS 3.0 / 2.0`（流式合成，支持复刻音色与多参数调节）、`Fish Audio TTS`（支持 `s3-pro-free`、自定义音色与情绪标签）或免费 `Edge-TTS`。
    - 在游戏 / Discord 设置中，将「麦克风输入」设为 **`CABLE Output (VB-Audio Virtual Cable)`**。
 
 ### 第三步：语言切换、悬浮窗与快捷键
@@ -162,38 +163,43 @@ tac-trans/
 ├── backend/                     # Python 3.11+ 本地核心引擎 (uv 管理)
 │   ├── pyproject.toml           # 依赖声明
 │   ├── uv.lock                  # 锁定依赖版本
-│   ├── tests/                   # Pytest 核心单元测试
+│   ├── tests/                   # Pytest 单元测试（含 conftest 隔离与多轮回归测试）
 │   └── app/
 │       ├── assets/tactrans.ico  # Windows 桌面客户端与任务栏多尺寸图标
-│       ├── desktop.py           # pywebview (WebView2) 原生无边框桌面入口
-│       ├── main.py              # FastAPI REST API、WebSocket 与前端静态托管
+│       ├── desktop.py           # pywebview (WebView2) 原生无边框桌面入口与便携模式路径解析
+│       ├── main.py              # FastAPI REST API、环境检查接口、WebSocket 与前端静态托管
 │       ├── config.py            # 配置模型、多厂商预设与混搭方案、FPS/WARDOGS 词库
-│       ├── security.py          # Windows DPAPI 本地 API Key 加密/解密与日志脱敏
-│       ├── logger.py            # 实时环形日志中心
-│       ├── ws_hub.py            # 线程安全 WebSocket 广播与历史回放
+│       ├── security.py          # Windows DPAPI 本地 API Key 加密/解密、Origin 校验与日志脱敏
+│       ├── logger.py            # 实时环形日志中心与本地滚动日志文件 (data/logs/tactrans.log)
+│       ├── ws_hub.py            # 线程安全 WebSocket 广播、有界队列与历史回放
 │       ├── providers/
-│       │   ├── http_client.py   # 共享异步 HTTP 连接池
+│       │   ├── doubao_auth.py   # 火山豆包语音新版 X-Api-Key 与旧版凭证统一鉴权解析
+│       │   ├── http_client.py   # 共享异步 HTTP 连接池（自动跟随事件循环生命周期）
 │       │   ├── llm.py           # 文本翻译与视觉 VLM 统一 OpenAI 兼容客户端
 │       │   ├── stt.py           # 豆包流式 2.0（一句话识别+说话人分离）、DeepSeek、SenseVoice 与 Qwen-Omni
-│       │   └── tts.py           # DeepSeek TTS、火山豆包语音 TTS 3.0/2.0 与 Edge-TTS 多语言合成
+│       │   └── tts.py           # DeepSeek TTS、火山豆包流式 TTS 3.0/2.0、Fish Audio TTS 与 Edge-TTS
 │       └── services/
+│           ├── env_check.py     # 只读免计费环境体检服务（模型/显示器/音频/密钥/网络连通性）
 │           ├── local_ocr.py     # RapidOCR PP-OCRv5 ESLAV 本地 CPU 英俄双语 OCR 与折行合并
 │           ├── screen_ocr.py    # 区域截屏、低帧差触发、快照 Diff 去重与异步翻译
-│           ├── screen_selector.py # 跨屏 Per-Monitor DPI 感知框选器
+│           ├── screen_selector.py # 跨屏 Per-Monitor DPI 感知框选器（兼容源码与冻结 EXE）
 │           ├── audio_in.py      # 7.1 降混、Pre/Post AGC、VAD 断句与队友语音捕获
 │           ├── audio_probe.py   # WASAPI 活跃播放端点与进程音频路由探测
 │           ├── denoiser.py      # DeepFilterNet3 旁路实时人声降噪
 │           ├── vad.py           # Silero AI 语音活动检测封装
-│           ├── voice_out.py     # 按住说话 TTS 合成与 FFT 重采样虚拟麦双路播放
+│           ├── voice_out.py     # 按住说话队列、虚拟麦可用性预检、TTS 合成与 FFT 重采样播放
 │           ├── key_sender.py    # 硬件扫描码自动按住游戏开麦键
 │           ├── text_trans.py    # 快捷文字翻译与剪贴板互译
 │           ├── hotkeys.py       # 全局点按 / 按住松开热键监听与安全调度
 │           └── window_ctrl.py   # 悬浮窗置顶、八向拖拽缩放与窗口图标控制
 ├── frontend/                    # React 19 + TypeScript + Vite + Tailwind CSS v4
 │   ├── public/                  # 网页 Favicon 与界面的高清 Logo 资源
+│   ├── tests/                   # 跨端设置草稿契约测试脚本
 │   └── src/
 │       ├── App.tsx              # 四宫格控制台 + 无边框单页悬浮窗主框架
-│       └── components/          # P1–P4 面板、SettingsModal（含 settings/ 子页）、LogsModal
+│       └── components/          # P1–P4 面板、SettingsModal（含 EnvCheckTab 等 settings/ 子页）、LogsModal
+├── scripts/
+│   └── process-cleanup.ps1      # 仅按项目路径安全清理旧进程的辅助脚本
 ├── .github/workflows/ci.yml     # Windows CI 自动测试与构建流水线
 ├── docs/images/                 # README 实机界面预览截图
 ├── config.example.json          # 默认配置结构参考模板（无密钥）
@@ -208,12 +214,12 @@ tac-trans/
 
 1. **点击开麦键没有触发游戏内 `K` / `L`？**
    - 若游戏以管理员权限运行，Windows 安全机制（UIPI）会阻止普通权限程序发送按键；请右键以**管理员身份**打开终端再运行 `.\restart.ps1`，或改为在游戏内对 `CABLE Output` 开启自由麦。
-2. **使用 Edge-TTS 偶尔提示超时或切换声音？**
-   - 微软 `speech.platform.bing.com` 在国内网络下偶发 TLS 重置，推荐在「设置 → 模型设置 → 语音合成设置」直接使用 **DeepSeek 官方 TTS**，国内直连稳定且保证小队麦与公麦始终为同一人声。
-3. **如何查看运行报错与延迟详情？**
-   - 点击顶部与「设置」并列的 **「日志」** 按钮，可按级别/模块筛选或一键复制日志排查。
-4. **本地配置文件保存在哪里？**
-   - 保存在项目根目录 `data/config.json`（已被 `.gitignore` 忽略，API Key 经 Windows DPAPI 加密，不会随 Git 提交泄露）。
+2. **豆包语音 / DeepSeek 等国内接口提示 `ConnectError` 或网络请求失败？**
+   - 常见原因是本机开启了 TUN / Clash 全局代理（Fake-IP `198.18.x.x`），将 `openspeech.bytedance.com`、`volces.com`、`deepseek.com` 等国内域名误走了海外节点导致 TLS 握手被重置。可打开 **「设置 → 环境检查」** 一键定位网络与 Fake-IP 状态，并在代理规则中将这些国内域名设为 `DIRECT` 直连。
+3. **使用 Edge-TTS 偶尔提示超时或切换声音？**
+   - 微软 `speech.platform.bing.com` 在国内网络下偶发 TLS 重置，推荐在「设置 → 模型设置 → 语音合成设置」使用 **DeepSeek 官方 TTS**、**火山豆包语音 TTS 3.0** 或 **Fish Audio TTS**，稳定且音色一致。
+4. **如何查看运行报错与本地日志文件？**
+   - 点击顶部与「设置」并列的 **「日志」** 按钮可实时筛选与复制，也可点击 **「打开日志目录」** 查看本地滚动日志文件 `data/logs/tactrans.log`；配置文件位于 `data/config.json`（已被 `.gitignore` 忽略，API Key 经 Windows DPAPI 绑定当前 Windows 用户加密保存，不会随 Git 提交泄露）。
 
 ---
 
