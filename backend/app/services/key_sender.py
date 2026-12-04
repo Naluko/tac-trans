@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import sys
 import threading
 import time
@@ -12,14 +13,22 @@ KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_SCANCODE = 0x0008
 MAPVK_VK_TO_VSC = 0
+TACTRANS_INJECTED_EXTRA_INFO = 0x54414354  # "TACT"
+_LOGGER = logging.getLogger(__name__)
 
 _SPECIAL_VK: dict[str, int] = {
     "space": 0x20,
     "tab": 0x09,
     "enter": 0x0D,
+    "return": 0x0D,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "backspace": 0x08,
     "caps_lock": 0x14,
+    "capslock": 0x14,
     "shift": 0x10,
     "ctrl": 0x11,
+    "control": 0x11,
     "alt": 0x12,
     "insert": 0x2D,
     "delete": 0x2E,
@@ -31,6 +40,20 @@ _SPECIAL_VK: dict[str, int] = {
     "down": 0x28,
     "left": 0x25,
     "right": 0x27,
+    "`": 0xC0,
+    "~": 0xC0,
+    "-": 0xBD,
+    "_": 0xBD,
+    "=": 0xBB,
+    "+": 0xBB,
+    "[": 0xDB,
+    "]": 0xDD,
+    "\\": 0xDC,
+    ";": 0xBA,
+    "'": 0xDE,
+    ",": 0xBC,
+    ".": 0xBE,
+    "/": 0xBF,
     **{f"f{i}": 0x6F + i for i in range(1, 25)},
 }
 
@@ -130,6 +153,7 @@ def resolve_vk_and_scan(key_name: str) -> tuple[int, int] | None:
         except Exception:
             vk = None
     if not vk:
+        _LOGGER.warning("无法解析游戏按键名: %r", key_name)
         return None
 
     scan = int(_USER32.MapVirtualKeyW(int(vk), MAPVK_VK_TO_VSC))
@@ -158,12 +182,15 @@ def _send_key_event(vk: int, scan: int, key_up: bool = False) -> bool:
                 wScan=scan,
                 dwFlags=flags,
                 time=0,
-                dwExtraInfo=0,
+                dwExtraInfo=TACTRANS_INJECTED_EXTRA_INFO,
             )
         ),
     )
     sent = _USER32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
-    return sent == 1
+    if sent != 1:
+        _LOGGER.warning("SendInput 发送按键失败 (vk=0x%X, key_up=%s)", vk, key_up)
+        return False
+    return True
 
 
 def release_all_held_keys() -> None:
@@ -171,12 +198,12 @@ def release_all_held_keys() -> None:
     with _HELD_LOCK:
         items = list(_HELD_KEYS.items())
         _HELD_KEYS.clear()
-    for (vk, scan), count in items:
-        if count > 0:
-            try:
-                _send_key_event(vk, scan, key_up=True)
-            except Exception:
-                pass
+        for (vk, scan), count in items:
+            if count > 0:
+                try:
+                    _send_key_event(vk, scan, key_up=True)
+                except Exception:
+                    pass
 
 
 @contextmanager
@@ -184,6 +211,7 @@ def hold_game_ptt_key(
     key_name: str | None,
     lead_ms: int = 130,
     tail_ms: int = 180,
+    stop_event: threading.Event | None = None,
 ) -> Iterator[bool]:
     """Holds a hardware-scancode key during TTS playback and guarantees release on exit."""
     if not key_name or sys.platform != "win32":
@@ -196,25 +224,34 @@ def hold_game_ptt_key(
         return
 
     vk, scan = resolved
-    pressed = _send_key_event(vk, scan, key_up=False)
-    if pressed:
-        with _HELD_LOCK:
-            _HELD_KEYS[(vk, scan)] = _HELD_KEYS.get((vk, scan), 0) + 1
+    with _HELD_LOCK:
+        cur = _HELD_KEYS.get((vk, scan), 0)
+        if cur == 0:
+            pressed = _send_key_event(vk, scan, key_up=False)
+            if pressed:
+                _HELD_KEYS[(vk, scan)] = 1
+        else:
+            _HELD_KEYS[(vk, scan)] = cur + 1
+            pressed = True
     try:
         if pressed and lead_ms > 0:
-            time.sleep(lead_ms / 1000.0)
+            if stop_event is not None:
+                stop_event.wait(lead_ms / 1000.0)
+            else:
+                time.sleep(lead_ms / 1000.0)
         yield pressed
     finally:
         if pressed:
-            if tail_ms > 0:
-                time.sleep(tail_ms / 1000.0)
+            if tail_ms > 0 and (stop_event is None or not stop_event.is_set()):
+                if stop_event is not None:
+                    stop_event.wait(tail_ms / 1000.0)
+                else:
+                    time.sleep(tail_ms / 1000.0)
             with _HELD_LOCK:
                 cur = _HELD_KEYS.get((vk, scan), 0)
                 if cur <= 1:
                     _HELD_KEYS.pop((vk, scan), None)
-                    should_release = cur == 1
+                    if cur == 1:
+                        _send_key_event(vk, scan, key_up=True)
                 else:
                     _HELD_KEYS[(vk, scan)] = cur - 1
-                    should_release = False
-            if should_release:
-                _send_key_event(vk, scan, key_up=True)

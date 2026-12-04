@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import io
+import queue
 import math
 import threading
 import time
 import uuid
 import wave
 from collections import deque
+from concurrent.futures import Future
 from datetime import datetime
 from typing import Any
 
@@ -177,8 +179,11 @@ class TeammateAudioService:
         self._stt_sem: asyncio.Semaphore | None = None
         self._flight_lock = threading.Lock()
         self._in_flight: int = 0
+        self._pending_futures: set[Future[None]] = set()
         self._ctrl_lock = threading.Lock()
         self._running = False
+        self._closed = False
+        self._session_id: int = 0
         self._active_stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._vad_lock = threading.Lock()
@@ -195,17 +200,26 @@ class TeammateAudioService:
 
     def _ensure_denoiser(self) -> DeepFilterDenoiser:
         with self._denoiser_lock:
+            if self._closed:
+                raise RuntimeError("TeammateAudioService 已关闭")
             if self._denoiser is None:
                 self._denoiser = DeepFilterDenoiser()
             return self._denoiser
 
     def prewarm_vad(self) -> tuple[bool, str]:
+        if self._closed:
+            return False, "service closed"
         vad = self._ensure_vad()
         return vad.available, vad.error
 
     def prewarm_denoiser(self) -> tuple[bool, str]:
-        denoiser = self._ensure_denoiser()
-        return denoiser.available, denoiser.error
+        if self._closed:
+            return False, "service closed"
+        try:
+            denoiser = self._ensure_denoiser()
+            return denoiser.available, denoiser.error
+        except RuntimeError as exc:
+            return False, str(exc)
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -257,10 +271,13 @@ class TeammateAudioService:
         if pyaudio is None:
             raise RuntimeError("未安装 pyaudiowpatch，无法捕获 Windows WASAPI Loopback 音频。")
         with self._ctrl_lock:
+            if self._closed:
+                raise RuntimeError("队友语音服务已关闭")
             if self._running:
                 return {"running": True}
 
-            target_idx = device_index if device_index is not None else self.cfg_mgr.config.audio_in.loopback_device_index
+            explicit_idx = device_index is not None
+            target_idx = device_index if explicit_idx else self.cfg_mgr.config.audio_in.loopback_device_index
             devices = self.list_loopback_devices()
             if not devices:
                 raise RuntimeError("未检测到任何可用的 WASAPI 扬声器环回设备。")
@@ -269,9 +286,10 @@ class TeammateAudioService:
             saved_name = self.cfg_mgr.config.audio_in.loopback_device_name.strip().lower()
             if target_idx is not None:
                 cand = next((d for d in devices if d["index"] == target_idx), None)
-                if cand and (not saved_name or saved_name in cand["name"].lower()):
+                # 显式传入 device_index 时不得被旧配置的 saved_name 否决。
+                if cand and (explicit_idx or not saved_name or saved_name in cand["name"].lower()):
                     chosen = cand
-            if chosen is None and saved_name:
+            if chosen is None and not explicit_idx and saved_name:
                 chosen = next((d for d in devices if saved_name in d["name"].lower()), None)
             if chosen is None:
                 chosen = next((d for d in devices if d["is_default"]), devices[0])
@@ -287,6 +305,8 @@ class TeammateAudioService:
 
             stop_event = threading.Event()
             self._active_stop_event = stop_event
+            self._session_id += 1
+            session_id = self._session_id
             self._running = True
             self._last_empty_ts = 0.0
             cfg_in = self.cfg_mgr.config.audio_in
@@ -316,7 +336,7 @@ class TeammateAudioService:
 
             self._thread = threading.Thread(
                 target=self._capture_worker,
-                args=(chosen["index"], chosen["channels"], chosen["sample_rate"], stop_event),
+                args=(chosen["index"], chosen["channels"], chosen["sample_rate"], stop_event, session_id),
                 daemon=True,
             )
             self._thread.start()
@@ -344,14 +364,23 @@ class TeammateAudioService:
                 self._active_stop_event.set()
             t = self._thread
             self._thread = None
+            stopped_sid = self._session_id
         if t and t.is_alive():
             t.join(timeout=2.0)
-        self.hub.emit_sync("audio_in_status", {"running": False, "denoise_active": False})
+        with self._ctrl_lock:
+            if not self._running and self._session_id == stopped_sid:
+                self.hub.emit_sync("audio_in_status", {"running": False, "denoise_active": False})
         return {"running": False}
 
     def close(self) -> None:
         """Stop capture and release native denoiser resources on shutdown."""
+        with self._flight_lock:
+            self._closed = True
+            pending = tuple(self._pending_futures)
         self.stop()
+        # cancel 会同步执行完成回调，因此不能在登记 Future 的锁内调用。
+        for fut in pending:
+            fut.cancel()
         with self._denoiser_lock:
             if self._denoiser is not None:
                 try:
@@ -366,20 +395,54 @@ class TeammateAudioService:
         channels: int,
         sample_rate: int,
         stop_event: threading.Event,
+        session_id: int = 0,
     ) -> None:
         assert pyaudio is not None
-        p = pyaudio.PyAudio()
+        p = None
         frames_per_buffer = max(256, int(sample_rate * 0.05))  # 50ms chunks
         stream = None
+        pcm_queue: queue.Queue[bytes] = queue.Queue(maxsize=40)
+        use_callback = False
+
+        def _pa_callback(in_data: bytes, _frame_count: int, _time_info: Any, _status_flags: int) -> tuple[None, int]:
+            if stop_event.is_set() or self._closed:
+                return (None, pyaudio.paComplete)
+            try:
+                pcm_queue.put_nowait(in_data)
+            except queue.Full:
+                try:
+                    pcm_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    pcm_queue.put_nowait(in_data)
+                except queue.Full:
+                    pass
+            return (None, pyaudio.paContinue)
+
         try:
-            stream = p.open(
-                format=pyaudio.paInt16,
-                channels=max(1, channels),
-                rate=sample_rate,
-                input=True,
-                input_device_index=dev_index,
-                frames_per_buffer=frames_per_buffer,
-            )
+            # 初始化失败也必须经过当前采集会话的状态清理。
+            p = pyaudio.PyAudio()
+            try:
+                stream = p.open(
+                    format=pyaudio.paInt16,
+                    channels=max(1, channels),
+                    rate=sample_rate,
+                    input=True,
+                    input_device_index=dev_index,
+                    frames_per_buffer=frames_per_buffer,
+                    stream_callback=_pa_callback,
+                )
+                use_callback = True
+            except TypeError:
+                stream = p.open(
+                    format=pyaudio.paInt16,
+                    channels=max(1, channels),
+                    rate=sample_rate,
+                    input=True,
+                    input_device_index=dev_index,
+                    frames_per_buffer=frames_per_buffer,
+                )
 
             pre_roll: deque[np.ndarray] = deque(maxlen=6)  # ~300ms pre-roll @ 16kHz
             speech_chunks: list[np.ndarray] = []
@@ -395,16 +458,36 @@ class TeammateAudioService:
             prev_denoise_active = False
             consecutive_read_errors = 0
 
-            while not stop_event.is_set() and self._running:
-                try:
-                    raw = stream.read(frames_per_buffer, exception_on_overflow=False)
-                    consecutive_read_errors = 0
-                except Exception as read_exc:
-                    consecutive_read_errors += 1
-                    if consecutive_read_errors >= 15:
-                        raise RuntimeError(f"音频设备已断开或不可用 ({read_exc})") from read_exc
-                    time.sleep(0.03)
-                    continue
+            while not stop_event.is_set() and self._running and not self._closed:
+                if use_callback:
+                    try:
+                        raw = pcm_queue.get(timeout=0.1)
+                        consecutive_read_errors = 0
+                    except queue.Empty:
+                        if stream is not None and hasattr(stream, "is_active"):
+                            try:
+                                if not stream.is_active() and not stop_event.is_set():
+                                    consecutive_read_errors += 1
+                                    if consecutive_read_errors >= 15:
+                                        raise RuntimeError("音频设备流已停止或断开")
+                            except RuntimeError:
+                                raise
+                            except Exception:
+                                pass
+                        continue
+                else:
+                    try:
+                        raw = stream.read(frames_per_buffer, exception_on_overflow=False)
+                        consecutive_read_errors = 0
+                    except Exception as read_exc:
+                        consecutive_read_errors += 1
+                        if consecutive_read_errors >= 15:
+                            raise RuntimeError(f"音频设备已断开或不可用 ({read_exc})") from read_exc
+                        time.sleep(0.03)
+                        continue
+
+                if stop_event.is_set() or self._closed:
+                    break
 
                 raw_f32 = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                 mono = downmix_to_mono_f32(raw_f32, channels)
@@ -416,8 +499,11 @@ class TeammateAudioService:
                 proc_mono = pre_agc.process(mono) if (cfg.agc_enabled and mono.size > 0) else mono
 
                 denoise_active = False
-                if cfg.denoise_enabled:
-                    denoiser = self._ensure_denoiser()
+                if cfg.denoise_enabled and not self._closed:
+                    try:
+                        denoiser = self._ensure_denoiser()
+                    except RuntimeError:
+                        break
                     if denoiser.available:
                         if not prev_denoise_active:
                             denoiser.reset()
@@ -555,12 +641,19 @@ class TeammateAudioService:
             if stream is not None:
                 try:
                     stream.stop_stream()
+                except Exception:
+                    pass
+                try:
                     stream.close()
                 except Exception:
                     pass
-            p.terminate()
+            if p is not None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
             with self._ctrl_lock:
-                if self._active_stop_event is stop_event:
+                if self._active_stop_event is stop_event and self._session_id == session_id:
                     self._running = False
                     self._active_stop_event = None
                     self._thread = None
@@ -570,7 +663,7 @@ class TeammateAudioService:
         if not chunks_16k or not self._loop or not self._loop.is_running():
             return
         with self._flight_lock:
-            if self._in_flight >= 4:
+            if self._closed or self._in_flight >= 4:
                 return
             self._in_flight += 1
 
@@ -578,18 +671,43 @@ class TeammateAudioService:
             spoken_ts = datetime.now().strftime("%H:%M:%S")
             mono_16k = normalize_utterance_f32(np.concatenate(chunks_16k))
             wav_bytes = pcm_f32_to_wav_bytes(mono_16k, TARGET_SR)
-            fut = asyncio.run_coroutine_threadsafe(self._process_wav(wav_bytes, spoken_ts), self._loop)
-            fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            with self._flight_lock:
+                # 编码期间可能已经关闭；提交与登记须一起完成，不能让 close 漏掉排队任务。
+                if self._closed:
+                    self._in_flight -= 1
+                    return
+                coro = self._process_wav(wav_bytes, spoken_ts)
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+                except Exception:
+                    coro.close()
+                    raise
+                self._pending_futures.add(fut)
+            fut.add_done_callback(self._forget_future)
         except Exception:
             with self._flight_lock:
                 self._in_flight = max(0, self._in_flight - 1)
 
+    def _forget_future(self, fut: Future[None]) -> None:
+        with self._flight_lock:
+            # 即便协程首次执行之前就被取消，Future 也一定会归还名额。
+            self._pending_futures.remove(fut)
+            self._in_flight -= 1
+        if not fut.cancelled():
+            fut.exception()
+
     async def _process_wav(self, wav_bytes: bytes, spoken_ts: str | None = None) -> None:
-        if self._stt_sem is None:
-            self._stt_sem = asyncio.Semaphore(2)
         try:
+            if self._closed:
+                return
+            if self._stt_sem is None:
+                self._stt_sem = asyncio.Semaphore(2)
             async with self._stt_sem:
+                if self._closed:
+                    return
                 res = await self.stt.speech_to_translated(wav_bytes, direction="en_to_zh")
+            if self._closed:
+                return
             if res.get("empty") or not res.get("translated"):
                 self._last_empty_ts = time.monotonic()
                 return
@@ -601,10 +719,17 @@ class TeammateAudioService:
                 "latency_ms": res["latency_ms"],
                 "model": res["model"],
             }
-            self.hub.record_history("teammate", item)
-            await self.hub.broadcast("teammate_subtitle", item)
-        except Exception as exc:
-            await self.hub.broadcast("toast", {"level": "error", "message": f"语音字幕翻译失败: {exc}"})
-        finally:
+            # 即使第三方识别器忽略取消并返回，也不能在关闭后发布迟到字幕。
             with self._flight_lock:
-                self._in_flight = max(0, self._in_flight - 1)
+                if self._closed:
+                    return
+                self.hub.record_history("teammate", item)
+            if self._closed:
+                return
+            await self.hub.broadcast("teammate_subtitle", item)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self._closed:
+                return
+            await self.hub.broadcast("toast", {"level": "error", "message": f"语音字幕翻译失败: {exc}"})

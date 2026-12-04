@@ -24,6 +24,9 @@ from app.config import (
     DOUBAO_TTS_VOICES,
     DOUBAO_TTS_VOICES_V2,
     DOUBAO_TTS_VOICES_V3,
+    FISH_TTS_MODELS,
+    FISH_TTS_VOICES_EN,
+    FISH_TTS_VOICES_RU,
     GAME_PROFILES,
     GAME_QUICK_PHRASES,
     PROVIDER_PRESETS,
@@ -36,9 +39,16 @@ from app.providers.http_client import close_http_client
 from app.providers.llm import LlmClient
 from app.providers.stt import SttClient
 from app.providers.tts import TtsClient
-from app.security import get_session_token, is_desktop_private_auth, is_masked_secret, is_valid_session_token
+from app.security import (
+    get_session_token,
+    is_desktop_private_auth,
+    is_masked_secret,
+    is_valid_session_token,
+    redact_secrets,
+)
 from app.services.audio_in import TeammateAudioService
 from app.services.audio_probe import probe_audio_endpoints
+from app.services.env_check import run_environment_check
 from app.services.hotkeys import HotkeyService, validate_hotkey_spec
 from app.services.key_sender import release_all_held_keys
 from app.services.screen_ocr import ScreenOcrService
@@ -137,6 +147,7 @@ def _prewarm_denoiser() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    app_logger.reopen()
     loop = asyncio.get_running_loop()
     hub.bind_loop(loop)
     audio_in_service.bind_loop(loop)
@@ -162,32 +173,38 @@ async def lifespan(_app: FastAPI):
         t.cancel()
     if pending_prewarm:
         await asyncio.gather(*pending_prewarm, return_exceptions=True)
-    hotkey_service.stop()
-    await asyncio.to_thread(audio_in_service.close)
-    await voice_out_service.shutdown()
-    release_all_held_keys()
-    await ocr_service.stop_monitor()
-    await close_http_client()
-    app_logger.close()
+    hub.unbind_loop()
+    for step in (
+        lambda: hotkey_service.stop(),
+        lambda: asyncio.to_thread(audio_in_service.close),
+        lambda: voice_out_service.shutdown(),
+        lambda: release_all_held_keys(),
+        lambda: ocr_service.close(),
+        lambda: close_http_client(),
+        lambda: app_logger.close(),
+    ):
+        try:
+            res = step()
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception:
+            pass
 
 
 app = FastAPI(title="TacTrans Local Engine", version="0.1.0", lifespan=lifespan)
 
 _LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", re.IGNORECASE)
 
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=["127.0.0.1", "localhost", "[::1]"],
-)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origin_regex=r"^http://(127\.0\.0\.1|localhost|\[::1\]):\d+$",
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-TacTrans-Token"],
-)
+def _allowed_cors_origins() -> list[str]:
+    extra = [item.strip() for item in os.environ.get("TACTRANS_CORS_ORIGINS", "").split(",") if item.strip()]
+    if os.environ.get("TACTRANS_DISABLE_AUTH") == "1":
+        defaults = ["http://127.0.0.1:5173", "http://localhost:5173"]
+        return list(dict.fromkeys(defaults + extra))
+    return extra
 
 
+# 中间件按 LIFO（后注册先执行）包裹：最外层 TrustedHost -> CORSMiddleware -> 最内层 Token 鉴权。
 @app.middleware("http")
 async def verify_local_session_token(request: Request, call_next: Any) -> Response:
     if (
@@ -199,6 +216,19 @@ async def verify_local_session_token(request: Request, call_next: Any) -> Respon
         if not is_valid_session_token(token):
             return JSONResponse(status_code=401, content={"detail": "Unauthorized local session token"})
     return await call_next(request)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_cors_origins(),
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-TacTrans-Token"],
+)
+
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=["127.0.0.1", "localhost", "[::1]"],
+)
 
 
 class RegionCreateReq(BaseModel):
@@ -239,11 +269,10 @@ class TestApiReq(BaseModel):
 
 
 class TestSttReq(BaseModel):
+    override_draft: dict[str, Any] | None = None
     provider: str | None = None
     base_url: str | None = None
     api_key: str | None = None
-    app_id: str | None = None
-    auth_mode: Literal["api_key", "legacy_app"] | None = None
     stt_mode: Literal["deepseek_asr", "doubao_asr", "chat_audio", "transcriptions"] | None = None
     model: str | None = None
 
@@ -287,6 +316,9 @@ async def bootstrap() -> dict[str, Any]:
         "doubao_tts_voices_v3": DOUBAO_TTS_VOICES_V3,
         "doubao_tts_voices_v2": DOUBAO_TTS_VOICES_V2,
         "doubao_tts_resources": DOUBAO_TTS_RESOURCES,
+        "fish_tts_models": FISH_TTS_MODELS,
+        "fish_tts_voices_en": FISH_TTS_VOICES_EN,
+        "fish_tts_voices_ru": FISH_TTS_VOICES_RU,
         "logs": app_logger.list_entries(),
         "status": _current_status(),
         "monitors": monitors,
@@ -309,20 +341,40 @@ async def list_devices() -> dict[str, Any]:
     }
 
 
+@app.get("/api/env-check")
+async def env_check(network: bool = True) -> dict[str, Any]:
+    return await run_environment_check(
+        cfg_mgr,
+        ocr_service,
+        audio_in_service,
+        voice_out_service,
+        hotkey_service,
+        app_logger,
+        check_network=network,
+    )
+
+
 @app.put("/api/config")
 async def update_config(patch: dict[str, Any]) -> dict[str, Any]:
     try:
-        for name, value in patch.get('hotkeys', {}).items():
-            if name != 'enabled':
-                validate_hotkey_spec(value)
+        hotkeys_patch = patch.get("hotkeys")
+        if hotkeys_patch is not None:
+            if not isinstance(hotkeys_patch, dict):
+                raise ValueError("hotkeys 配置必须是对象")
+            for name, value in hotkeys_patch.items():
+                if name != "enabled":
+                    validate_hotkey_spec(value)
+        prev_region_id = cfg_mgr.config.screen_ocr.active_region_id
         await asyncio.to_thread(cfg_mgr.update, patch)
+        if cfg_mgr.config.screen_ocr.active_region_id != prev_region_id:
+            ocr_service.reset_region_state()
         if "hotkeys" in patch:
-            await asyncio.to_thread(hotkey_service.start)
+            await asyncio.to_thread(hotkey_service.reload)
         data = cfg_mgr.public_dump()
         await hub.broadcast("config_updated", {"config": data, "status": _current_status()})
         return {"config": data, "status": _current_status()}
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 def _resolve_provider_req_inputs(req: TestApiReq | None) -> tuple[str | None, str | None, str | None]:
@@ -351,12 +403,16 @@ async def test_api(req: TestApiReq | None = None) -> dict[str, Any]:
             capability=cap,
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/test-stt")
 async def test_stt(req: TestSttReq | None = None) -> dict[str, Any]:
     try:
+        if req and req.override_draft is not None:
+            # 不改全局配置或客户端。让实际识别和测试从同一份已解析的配置取得凭证。
+            view = cfg_mgr.preview(req.override_draft)
+            return await SttClient(view, LlmClient(view)).test_connection()
         raw_key = req.api_key if req else None
         if raw_key and is_masked_secret(raw_key):
             raw_key = None
@@ -364,13 +420,11 @@ async def test_stt(req: TestSttReq | None = None) -> dict[str, Any]:
             provider=req.provider if req else None,
             base_url=req.base_url if req else None,
             api_key=raw_key,
-            app_id=req.app_id if req else None,
-            auth_mode=req.auth_mode if req else None,
             stt_mode=req.stt_mode if req else None,
             model=req.model if req else None,
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/provider-models")
@@ -384,9 +438,10 @@ async def list_provider_models(req: TestApiReq | None = None) -> dict[str, Any]:
             provider=req.provider if req else None,
             base_url=use_url,
             api_key=raw_key,
+            capability=req.capability if req else "llm",
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 # ---------- P1: Screen OCR & Chat Monitor ----------
@@ -395,12 +450,15 @@ async def ocr_select_region(req: RegionCreateReq) -> dict[str, Any]:
     try:
         return await ocr_service.select_and_save_region(req.name)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.delete("/api/ocr/regions/{region_id}")
 async def ocr_delete_region(region_id: str) -> dict[str, Any]:
+    prev_region_id = cfg_mgr.config.screen_ocr.active_region_id
     await asyncio.to_thread(cfg_mgr.delete_ocr_region, region_id)
+    if cfg_mgr.config.screen_ocr.active_region_id != prev_region_id or region_id == prev_region_id:
+        ocr_service.reset_region_state()
     data = cfg_mgr.public_dump()
     await hub.broadcast("config_updated", {"config": data, "status": _current_status()})
     return {"config": data}
@@ -411,7 +469,7 @@ async def ocr_snip() -> dict[str, Any]:
     try:
         return await ocr_service.snip_and_translate()
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/ocr/scan")
@@ -419,7 +477,7 @@ async def ocr_scan() -> dict[str, Any]:
     try:
         return await ocr_service.scan_active_region(force=True)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/ocr/monitor/start")
@@ -427,7 +485,7 @@ async def ocr_monitor_start() -> dict[str, Any]:
     try:
         return await ocr_service.start_monitor()
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/ocr/monitor/stop")
@@ -448,7 +506,7 @@ async def audio_in_start(req: AudioStartReq | None = None) -> dict[str, Any]:
         dev_idx = req.device_index if req else None
         return await asyncio.to_thread(audio_in_service.start, dev_idx)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/audio-in/stop")
@@ -467,7 +525,7 @@ async def voice_out_start(req: VoiceStartReq | None = None) -> dict[str, Any]:
         ch = req.channel_override if req else None
         return await voice_out_service.start_recording_ptt(ch)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/voice-out/stop")
@@ -475,7 +533,7 @@ async def voice_out_stop() -> dict[str, Any]:
     try:
         return await voice_out_service.stop_recording_ptt()
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/voice-out/speak")
@@ -488,7 +546,7 @@ async def voice_out_speak(req: SpeakReq) -> dict[str, Any]:
             tts_overrides=req.tts_overrides,
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 # ---------- P4: Quick Text Translation ----------
@@ -501,7 +559,7 @@ async def text_translate(req: TextTranslateReq) -> dict[str, Any]:
             copy_to_clipboard=req.copy_to_clipboard,
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/text/clipboard")
@@ -509,7 +567,7 @@ async def text_clipboard() -> dict[str, Any]:
     try:
         return await text_service.translate_clipboard(cfg_mgr.config.voice_out.speech_style)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/clipboard/copy")
@@ -518,7 +576,7 @@ async def copy_text(req: CopyReq) -> dict[str, bool]:
         await asyncio.to_thread(pyperclip.copy, req.text)
         return {"ok": True}
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
 
 @app.post("/api/hotkeys/pause")
@@ -621,13 +679,15 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             await ws.close(code=4401)
             return
 
-    await hub.connect(ws, subprotocol=selected_proto)
     try:
+        await hub.connect(ws, subprotocol=selected_proto)
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
-        hub.disconnect(ws)
+        pass
     except Exception:
+        pass
+    finally:
         hub.disconnect(ws)
 
 
@@ -642,8 +702,28 @@ if FRONTEND_DIST.exists():
         app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
 
+def _should_inject_spa_token(request: Request) -> bool:
+    """非桌面模式仅向同源页面导航响应注入令牌，防止同机跨端口脚本拉取。"""
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(origin)
+        req_scheme = request.url.scheme.lower()
+        req_netloc = (request.headers.get("host") or request.url.netloc).lower()
+        if (parsed.scheme or "").lower() != req_scheme or (parsed.netloc or "").lower() != req_netloc:
+            return False
+    fetch_mode = (request.headers.get("sec-fetch-mode") or "").strip().lower()
+    if fetch_mode and fetch_mode != "navigate":
+        return False
+    fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site == "cross-site":
+        return False
+    return True
+
+
 @app.get("/{full_path:path}")
-async def serve_spa(full_path: str) -> Response:
+async def serve_spa(full_path: str, request: Request) -> Response:
     global _INDEX_HTML_CACHE
     if full_path == "api" or full_path.startswith("api/"):
         raise HTTPException(status_code=404, detail="Not Found")
@@ -677,8 +757,10 @@ async def serve_spa(full_path: str) -> Response:
     html = _INDEX_HTML_CACHE[2]
     if is_desktop_private_auth():
         token_meta = '<meta name="tactrans-auth-mode" content="desktop-bridge" />'
-    else:
+    elif _should_inject_spa_token(request):
         token_meta = f'<meta name="tactrans-token" content="{get_session_token()}" />'
+    else:
+        token_meta = '<meta name="tactrans-auth-mode" content="origin-blocked" />'
     if "</head>" in html:
         html = html.replace("</head>", f"  {token_meta}\n  </head>", 1)
     else:

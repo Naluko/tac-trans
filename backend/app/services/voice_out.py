@@ -315,7 +315,9 @@ class VoiceOutService:
         inputs.sort(key=lambda d: (0 if d["is_default"] else 1, d["raw_name"].lower()))
         return {"inputs": inputs, "outputs": outputs}
 
-    def _resolve_device(self, saved_idx: int | None, saved_name: str, kind: str) -> int | None:
+    def _resolve_device(
+        self, saved_idx: int | None, saved_name: str, kind: str, *, allow_default_fallback: bool = True,
+    ) -> int | None:
         """Resolve audio device resiliently by saved name (preferring WASAPI) if numeric indices shifted."""
         hostapis = sd.query_hostapis()
         all_devs = sd.query_devices()
@@ -342,6 +344,10 @@ class VoiceOutService:
                         fallback_match = i
             if fallback_match is not None:
                 return fallback_match
+
+        # 显式绑定的虚拟麦失联时不能将默认扬声器当作匹配结果。
+        if not allow_default_fallback:
+            return None
 
         # 3. Fallback to WASAPI default input/output
         def_key = "default_input_device" if kind == "input" else "default_output_device"
@@ -488,13 +494,15 @@ class VoiceOutService:
             self._recording = False
             stream = self._stream
             self._stream = None
-            chunks = list(self._chunks)
-            self._chunks = []
             rec_sr = self._rec_sr
             channel_override = self._channel_override
             self._channel_override = None
 
         await asyncio.to_thread(self._close_input_stream, stream)
+        # 停流并等待 PortAudio 回调退出后再读取清空 _chunks，避免尾帧写入竞争。
+        with self._lock:
+            chunks = list(self._chunks)
+            self._chunks = []
         if self._playback_stop.is_set():
             return {'skipped': True}
         if rec_sr <= 0 or sum(chunk.size for chunk in chunks) < rec_sr * MIN_RECORDING_SEC:
@@ -514,7 +522,8 @@ class VoiceOutService:
             try:
                 await self._process_recording(np.concatenate(chunks), rec_sr, channel)
             except Exception as exc:
-                await self.hub.broadcast('toast', {'level': 'error', 'message': f'语音报点失败: {exc}'})
+                if not getattr(exc, "_tactrans_toasted", False):
+                    await self.hub.broadcast('toast', {'level': 'error', 'message': f'语音报点失败: {exc}'})
             finally:
                 self._queue.task_done()
 
@@ -568,20 +577,17 @@ class VoiceOutService:
                 lang = str(ov.get("target_language") or "") or None
                 engine = str(ov.get("tts_engine") or "") or None
                 ds_voice = str(ov.get("deepseek_tts_voice") or "") or None
-                if engine == "edge_tts" or (not engine and self.cfg_mgr.config.voice_out.tts_engine == "edge_tts"):
-                    eff_lang = lang or self.cfg_mgr.config.target_language
-                    voice = str(ov.get("tts_voice_ru" if eff_lang == "ru" else "tts_voice") or "") or None
-                else:
-                    eff_lang = lang or self.cfg_mgr.config.target_language
-                    voice = str(ov.get("tts_voice_ru" if eff_lang == "ru" else "tts_voice") or "") or None
+                # 所有引擎都可能回退到 Edge，备用音色始终跟随实际目标语言。
+                eff_lang = lang or self.cfg_mgr.config.target_language
+                voice = str(ov.get("tts_voice_ru" if eff_lang == "ru" else "tts_voice") or "") or None
                 rate = str(ov.get("tts_rate") or "") or None
                 pitch = str(ov.get("tts_pitch") or "") or None
 
                 doubao_ov = {
                     k: ov[k]
                     for k in (
-                        "doubao_tts_auth_mode",
-                        "doubao_tts_app_id",
+                        "doubao_tts_base_url",
+                        "doubao_tts_api_key",
                         "doubao_tts_access_key",
                         "doubao_tts_resource_id",
                         "doubao_tts_voice",
@@ -595,6 +601,33 @@ class VoiceOutService:
                     if k in ov
                 } or None
 
+                fish_ov = {
+                    k: ov[k]
+                    for k in (
+                        "fish_tts_base_url",
+                        "fish_tts_api_key",
+                        "fish_tts_model",
+                        "fish_tts_reference_id",
+                        "fish_tts_reference_id_ru",
+                        "fish_tts_emotion",
+                        "fish_tts_speed",
+                        "fish_tts_volume",
+                        "fish_tts_temperature",
+                        "fish_tts_top_p",
+                        "fish_tts_latency",
+                        "fish_tts_chunk_length",
+                        "fish_tts_normalize",
+                        "fish_tts_mp3_bitrate",
+                    )
+                    if k in ov
+                } or None
+
+                deepseek_ov = {
+                    k: ov[k]
+                    for k in ("deepseek_tts_base_url", "deepseek_tts_api_key")
+                    if k in ov
+                } or None
+
                 audio, sr, tts_ms = await self.tts.synthesize_pcm(
                     target_text,
                     voice=voice,
@@ -604,6 +637,8 @@ class VoiceOutService:
                     tts_engine=engine,
                     deepseek_tts_voice=ds_voice,
                     doubao_overrides=doubao_ov,
+                    fish_overrides=fish_ov,
+                    deepseek_overrides=deepseek_ov,
                     strict_engine=is_preview,
                     use_cache=not is_preview,
                 )
@@ -626,6 +661,7 @@ class VoiceOutService:
                 await self._play_audio(audio, sr, ptt_key=ptt_key, overrides=ov)
                 return item
             except Exception as exc:
+                setattr(exc, "_tactrans_toasted", True)
                 await self.hub.broadcast("toast", {"level": "error", "message": f"外语语音合成/播放失败: {exc}"})
                 raise
             finally:
@@ -644,19 +680,30 @@ class VoiceOutService:
         cfg = self.cfg_mgr.config.voice_out
         ov = device_overrides or {}
         vmic_idx_cfg = ov["virtual_mic_device_index"] if "virtual_mic_device_index" in ov else cfg.virtual_mic_device_index
-        vmic_name_cfg = str(ov.get("virtual_mic_device_name", cfg.virtual_mic_device_name) or "")
+        if "virtual_mic_device_name" in ov:
+            vmic_name_cfg = str(ov.get("virtual_mic_device_name") or "")
+        elif "virtual_mic_device_index" in ov:
+            vmic_name_cfg = ""
+        else:
+            vmic_name_cfg = str(cfg.virtual_mic_device_name or "")
         mon_idx_cfg = ov["monitor_device_index"] if "monitor_device_index" in ov else cfg.monitor_device_index
-        mon_name_cfg = str(ov.get("monitor_device_name", cfg.monitor_device_name) or "")
+        if "monitor_device_name" in ov:
+            mon_name_cfg = str(ov.get("monitor_device_name") or "")
+        elif "monitor_device_index" in ov:
+            mon_name_cfg = ""
+        else:
+            mon_name_cfg = str(cfg.monitor_device_name or "")
         enable_local_mon = bool(ov.get("enable_local_monitor", cfg.enable_local_monitor))
 
         targets: list[tuple[int | None, float]] = []
 
-        vmic_idx = (
-            self._resolve_device(vmic_idx_cfg, vmic_name_cfg, kind="output")
-            if (vmic_idx_cfg is not None or vmic_name_cfg)
-            else None
-        )
-        if vmic_idx is not None:
+        vmic_idx = None
+        if vmic_idx_cfg is not None or vmic_name_cfg.strip():
+            vmic_idx = self._resolve_device(vmic_idx_cfg, vmic_name_cfg.strip(), kind="output", allow_default_fallback=False)
+            if vmic_idx is None:
+                # 在创建播放线程或按下游戏 PTT 之前终止，避免意外外放或开麦。
+                raise RuntimeError("已绑定的虚拟麦克风设备已断开或不可用，请检查虚拟声卡并在设置中重新选择")
+            self._preflight_virtual_mic(vmic_idx)
             targets.append((vmic_idx, 1.0))
 
         if enable_local_mon:
@@ -672,14 +719,23 @@ class VoiceOutService:
         if not targets:
             targets.append((_resolve_preferred_default_output(), 0.9))
 
-        with hold_game_ptt_key(ptt_key, lead_ms=cfg.game_ptt_lead_ms, tail_ms=cfg.game_ptt_tail_ms):
+        play_errors: list[Exception] = []
+        err_lock = threading.Lock()
+        with hold_game_ptt_key(
+            ptt_key,
+            lead_ms=cfg.game_ptt_lead_ms,
+            tail_ms=cfg.game_ptt_tail_ms,
+            stop_event=self._playback_stop,
+        ):
             threads: list[threading.Thread] = []
             for dev_idx, gain in targets:
-                t = threading.Thread(
-                    target=self._play_single_device,
-                    args=(audio * gain, src_sr, dev_idx),
-                    daemon=True,
-                )
+                def _run_target(idx: int | None = dev_idx, g: float = gain) -> None:
+                    err = self._play_single_device(audio * g, src_sr, idx)
+                    if err is not None:
+                        with err_lock:
+                            play_errors.append(err)
+
+                t = threading.Thread(target=_run_target, daemon=True)
                 t.start()
                 threads.append(t)
 
@@ -687,7 +743,51 @@ class VoiceOutService:
             for t in threads:
                 t.join()
 
-    def _play_single_device(self, audio: np.ndarray, src_sr: int, dev_idx: int | None) -> None:
+        if play_errors and not self._playback_stop.is_set():
+            if len(play_errors) >= len(targets):
+                first_err = play_errors[0]
+                if vmic_idx is not None and len(targets) == 1:
+                    raise RuntimeError(
+                        f"已绑定的虚拟麦克风设备无法打开（可能已在 Windows 声音设置中被禁用或断开，请检查虚拟声卡）: {first_err}"
+                    ) from first_err
+                raise first_err
+            self.hub.emit_sync("toast", {"level": "warn", "message": f"部分音频输出设备播放失败: {play_errors[0]}"})
+
+    def _preflight_virtual_mic(self, dev_idx: int) -> None:
+        """在按下游戏 PTT 前校验已绑定的虚拟麦流设置，尽量拦截运行期间被禁用的缓存设备。"""
+        check_fn = getattr(sd, "check_output_settings", None)
+        if not callable(check_fn):
+            return
+        try:
+            dev_info = sd.query_devices(dev_idx, kind="output")
+        except Exception:
+            return
+        if not isinstance(dev_info, dict) or "default_samplerate" not in dev_info:
+            return
+        dst_sr = int(dev_info["default_samplerate"])
+        max_ch = max(1, int(dev_info.get("max_output_channels", 2)))
+        try:
+            hostapi_name = sd.query_hostapis()[dev_info["hostapi"]]["name"]
+        except Exception:
+            hostapi_name = ""
+        ch_candidates = [max_ch, 2] if "WASAPI" in hostapi_name and max_ch > 2 else [min(2, max_ch), max_ch]
+        seen_ch: list[int] = []
+        for ch in ch_candidates:
+            if ch >= 1 and ch not in seen_ch:
+                seen_ch.append(ch)
+        last_exc: Exception | None = None
+        for ch in seen_ch:
+            try:
+                check_fn(device=dev_idx, samplerate=dst_sr, channels=ch, dtype="float32")
+                return
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise RuntimeError(
+                f"已绑定的虚拟麦克风设备无法打开（可能已在 Windows 声音设置中被禁用或断开，请检查虚拟声卡）: {last_exc}"
+            ) from last_exc
+
+    def _play_single_device(self, audio: np.ndarray, src_sr: int, dev_idx: int | None) -> Exception | None:
         if self._playback_stop.is_set():
             return
         stream: sd.OutputStream | None = None
@@ -744,8 +844,9 @@ class VoiceOutService:
                     break
                 chunk = prepared[pos : pos + block]
                 stream.write(chunk)
+            return None
         except Exception as exc:
-            self.hub.emit_sync("toast", {"level": "error", "message": f"音频输出设备播放失败: {exc}"})
+            return exc
         finally:
             if stream is not None:
                 with self._pa_lock:

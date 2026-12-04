@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import inspect
+import sys
 import threading
 from typing import Any, Awaitable, Callable
 
 from pynput import keyboard
 
 from app.config import ConfigManager
+from app.services.key_sender import TACTRANS_INJECTED_EXTRA_INFO
 from app.services.screen_ocr import ScreenOcrService
 from app.services.text_trans import TextTransService
 from app.services.voice_out import VoiceOutService
@@ -20,6 +24,28 @@ _SPECIAL_KEYS = {
     *{f"f{i}" for i in range(1, 25)},
 }
 
+_MOD_FOLD = {
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "ctrl_l": "ctrl",
+    "ctrl_r": "ctrl",
+    "shift_l": "shift",
+    "shift_r": "shift",
+}
+
+if sys.platform == "win32":
+    _USER32 = ctypes.WinDLL("user32", use_last_error=True)
+    _USER32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _USER32.GetAsyncKeyState.restype = ctypes.c_short
+else:
+    _USER32 = None
+
+_MOD_VK_CHECKS = (
+    (keyboard.Key.alt, (0x12, 0xA4, 0xA5)),
+    (keyboard.Key.ctrl, (0x11, 0xA2, 0xA3)),
+    (keyboard.Key.shift, (0x10, 0xA0, 0xA1)),
+)
+
 
 def normalize_hotkey(raw: str) -> str:
     """Accept friendly formats like 'F8', 'Alt+W', '<alt>+w', 'Ctrl+Shift+T' -> pynput format."""
@@ -32,6 +58,7 @@ def normalize_hotkey(raw: str) -> str:
         bare = p.strip("<>")
         bare = {'capslock': 'caps_lock', 'control': 'ctrl', 'escape': 'esc',
                 'return': 'enter', 'win': 'cmd'}.get(bare, bare)
+        bare = _MOD_FOLD.get(bare, bare)
         if bare in _SPECIAL_KEYS:
             out.append(f"<{bare}>")
         else:
@@ -70,6 +97,7 @@ class HotkeyService:
         self.hub = hub
         self._loop: asyncio.AbstractEventLoop | None = None
         self._listener: keyboard.Listener | None = None
+        self._is_real_listener: bool = False
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._pause_count: int = 0
@@ -115,67 +143,96 @@ class HotkeyService:
                 return key
         return key
 
-    def _on_press(self, key: Any) -> None:
-        canon = self._canonical(key)
-        start_channel: str | None = None
+    def _prune_stale_modifiers_locked(self, hotkeys: list[keyboard.HotKey]) -> None:
+        """Clear modifier keys in _pressed/HotKey._state if OS reports them no longer held (e.g. Alt+Tab/UAC)."""
+        if sys.platform != "win32" or _USER32 is None or not self._is_real_listener:
+            return
+        for mod_key, vks in _MOD_VK_CHECKS:
+            if mod_key in self._pressed:
+                if not any(_USER32.GetAsyncKeyState(vk) & 0x8000 for vk in vks):
+                    self._pressed.discard(mod_key)
+                    for hk in hotkeys:
+                        try:
+                            hk.release(mod_key)
+                        except Exception:
+                            pass
+
+    def _on_press(self, key: Any, *_extra: Any, listener_ref: Any = None) -> None:
         with self._state_lock:
+            # 验证来源、修改按键状态和投递 PTT 指令必须属于同一次监听会话。
+            if listener_ref is not None and listener_ref is not self._listener:
+                return
+            canon = self._canonical(key)
+            self._prune_stale_modifiers_locked(self._hotkeys)
             self._pressed.add(canon)
-            hotkeys = list(self._hotkeys)
             if self._active_ptt is None:
                 for channel, target_keys in self._ptt_bindings:
                     if target_keys.issubset(self._pressed):
                         self._active_ptt = (channel, target_keys)
-                        start_channel = channel
+                        self._start_ptt(channel)
                         break
-        for hk in hotkeys:
-            try:
-                hk.press(canon)
-            except Exception:
-                pass
-        if start_channel is not None:
-            self._start_ptt(start_channel)
+            for hk in self._hotkeys:
+                try:
+                    hk.press(canon)
+                except Exception:
+                    pass
 
-    def _on_release(self, key: Any) -> None:
-        canon = self._canonical(key)
-        should_stop_ptt = False
+    def _on_release(self, key: Any, *_extra: Any, listener_ref: Any = None) -> None:
         with self._state_lock:
+            if listener_ref is not None and listener_ref is not self._listener:
+                return
+            canon = self._canonical(key)
             self._pressed.discard(canon)
-            hotkeys = list(self._hotkeys)
             if self._active_ptt is not None:
                 _, target_keys = self._active_ptt
                 if canon in target_keys:
                     self._active_ptt = None
-                    should_stop_ptt = True
-        for hk in hotkeys:
-            try:
-                hk.release(canon)
-            except Exception:
-                pass
-        if should_stop_ptt:
-            self._stop_ptt()
+                    self._stop_ptt()
+            for hk in self._hotkeys:
+                try:
+                    hk.release(canon)
+                except Exception:
+                    pass
 
     def pause(self) -> None:
         with self._lock:
             self._pause_count += 1
-            self._stop_locked()
+            old = self._stop_locked()
+        self._join_listener(old)
 
     def resume(self) -> None:
         with self._lock:
             if self._pause_count > 0:
                 self._pause_count -= 1
-            if self._pause_count == 0:
-                self._start_locked()
+            old = self._start_locked() if self._pause_count == 0 else None
+        self._join_listener(old)
+
+    def reload(self) -> None:
+        """Reload hotkey bindings from config without clearing an active pause refcount."""
+        with self._lock:
+            old = self._start_locked() if self._pause_count == 0 else None
+        self._join_listener(old)
 
     def start(self) -> None:
         with self._lock:
             self._pause_count = 0
-            self._start_locked()
+            old = self._start_locked()
+        self._join_listener(old)
 
-    def _start_locked(self) -> None:
-        self._stop_locked()
+    @staticmethod
+    def _join_listener(old: Any) -> None:
+        if old is not None and hasattr(old, "join"):
+            try:
+                old.join(timeout=1.0)
+            except Exception:
+                pass
+
+    def _start_locked(self) -> Any:
+        old = self._stop_locked()
+        # 旧线程由调用者在释放生命周期锁后等待，不阻塞并发启停。
         hk = self.cfg_mgr.config.hotkeys
         if not hk.enabled:
-            return
+            return old
 
         tap_candidates: list[tuple[str, str, Callable[[], None]]] = [
             ("即时框选翻译", normalize_hotkey(hk.ocr_snip), lambda: self._schedule(self.ocr.snip_and_translate, "即时框选翻译")),
@@ -202,76 +259,104 @@ class HotkeyService:
             ("公麦开麦热键", normalize_hotkey(hk.ptt_channel_2), "channel_2"),
         ]
 
-        seen_keys: set[str] = set()
+        seen_keys: set[frozenset[Any]] = set()
         hotkeys: list[keyboard.HotKey] = []
         ptt_bindings: list[tuple[str, frozenset[Any]]] = []
 
         for label, key_str, channel in ptt_candidates:
             if not key_str:
                 continue
-            if key_str in seen_keys:
-                self.hub.emit_sync("toast", {"level": "warn", "message": f"热键 {key_str} 冲突，已跳过「{label}」"})
-                continue
             try:
                 parsed = keyboard.HotKey.parse(key_str)
-                seen_keys.add(key_str)
-                ptt_bindings.append((channel, frozenset(parsed)))
             except Exception as exc:
                 self.hub.emit_sync("toast", {"level": "error", "message": f"热键「{label}」({key_str}) 格式无效，已跳过: {exc}"})
+                continue
+            combo_set = frozenset(parsed)
+            if combo_set in seen_keys:
+                self.hub.emit_sync("toast", {"level": "warn", "message": f"热键 {key_str} 冲突，已跳过「{label}」"})
+                continue
+            seen_keys.add(combo_set)
+            ptt_bindings.append((channel, combo_set))
 
         for label, key_str, cb in tap_candidates:
             if not key_str:
                 continue
-            if key_str in seen_keys:
-                self.hub.emit_sync("toast", {"level": "warn", "message": f"热键 {key_str} 冲突，已跳过「{label}」"})
-                continue
             try:
                 parsed = keyboard.HotKey.parse(key_str)
-                seen_keys.add(key_str)
-                hotkeys.append(keyboard.HotKey(parsed, cb))
             except Exception as exc:
                 self.hub.emit_sync("toast", {"level": "error", "message": f"热键「{label}」({key_str}) 格式无效，已跳过: {exc}"})
+                continue
+            combo_set = frozenset(parsed)
+            if combo_set in seen_keys:
+                self.hub.emit_sync("toast", {"level": "warn", "message": f"热键 {key_str} 冲突，已跳过「{label}」"})
+                continue
+            seen_keys.add(combo_set)
+            hotkeys.append(keyboard.HotKey(parsed, cb))
 
         if not hotkeys and not ptt_bindings:
-            return
+            return old
 
         # Match more specific multi-key combos before shorter subsets
         ptt_bindings.sort(key=lambda item: len(item[1]), reverse=True)
 
-        with self._state_lock:
-            self._pressed.clear()
-            self._active_ptt = None
-            self._hotkeys = hotkeys
-            self._ptt_bindings = ptt_bindings
-
         try:
-            self._listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
-            self._listener.start()
-        except Exception as exc:
+            listener_cls = keyboard.Listener
+            kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(listener_cls)
+                supports_filter = "win32_event_filter" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                supports_filter = False
+
+            if sys.platform == "win32" and supports_filter:
+                def _win32_filter(_msg: int, data: Any) -> bool:
+                    # 过滤软件自身 SendInput 注入的按键，防止游戏自动开麦反过来误触发全局热键。
+                    return getattr(data, "dwExtraInfo", 0) != TACTRANS_INJECTED_EXTRA_INFO
+
+                kwargs["win32_event_filter"] = _win32_filter
+
+            # 每个闭包只引用本次创建的实例，而不是回调到达时的 self._listener。
+            listener = listener_cls(
+                on_press=lambda key, *args: self._on_press(key, *args, listener_ref=listener),
+                on_release=lambda key, *args: self._on_release(key, *args, listener_ref=listener),
+                **kwargs,
+            )
             with self._state_lock:
-                self._hotkeys = []
-                self._ptt_bindings = []
-            self._listener = None
+                self._hotkeys = hotkeys
+                self._ptt_bindings = ptt_bindings
+                self._is_real_listener = supports_filter
+                self._listener = listener
+            listener.start()
+        except Exception as exc:
+            self._stop_locked()
             self.hub.emit_sync("toast", {"level": "error", "message": f"全局热键注册失败，请检查按键格式: {exc}"})
 
-    def _stop_locked(self) -> None:
-        if self._listener is not None:
-            try:
-                self._listener.stop()
-            except Exception:
-                pass
-            self._listener = None
+        return old
+
+    def _stop_locked(self) -> Any:
         should_stop_ptt = False
         with self._state_lock:
+            old = self._listener
+            self._listener = None
+            self._is_real_listener = False
             self._pressed.clear()
             self._hotkeys = []
             self._ptt_bindings = []
             if self._active_ptt is not None:
                 self._active_ptt = None
                 should_stop_ptt = True
+        if old is not None:
+            try:
+                old.stop()
+            except Exception:
+                pass
         if should_stop_ptt:
             self._stop_ptt()
+        return old
 
     def stop(self) -> None:
         with self._lock:
-            self._stop_locked()
+            old = self._stop_locked()
+        self._join_listener(old)

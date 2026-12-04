@@ -9,7 +9,7 @@ import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterable, Literal
 from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator
 
@@ -19,6 +19,7 @@ from app.security import (
     is_encrypted,
     is_masked_secret,
     mask_secret,
+    validate_header_secret,
 )
 
 
@@ -52,7 +53,17 @@ def validate_api_base_url(url: str) -> str:
     cleaned = (url or "").strip()
     if not cleaned:
         return ""
+    if "\\" in cleaned or any(ord(c) <= 32 or ord(c) == 127 for c in cleaned):
+        raise ValueError("API Base URL 不能包含空白、控制字符或反斜杠")
     parsed = urlparse(cleaned)
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("API Base URL 不能包含用户名密码、查询参数或片段")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("API Base URL 端口号不合法") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("API Base URL 端口号超出范围")
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
     if scheme == "https" and host:
@@ -132,13 +143,12 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "doubao_speech": {
         "name": "火山豆包语音 (OpenSpeech)",
         "badge": "豆包 ASR / TTS 专用",
-        "description": "火山引擎「豆包语音」独立控制台（非火山方舟）：默认填新版 API Key（可选切换旧版 App ID + Access Token），驱动豆包流式语音识别 2.0（一句话识别）与豆包 TTS 3.0/2.0",
+        "description": "火山引擎「豆包语音」独立控制台（非火山方舟）：填写新版 API Key (X-Api-Key)，统一驱动豆包流式语音识别 2.0（一句话识别）与豆包 TTS 3.0/2.0",
         "base_url": "https://openspeech.bytedance.com",
         "llm_model": "",
         "vlm_model": "",
         "stt_mode": "doubao_asr",
         "stt_model": "volc.seedasr.sauc.duration",
-        "requires_app_id": True,
         "supports_llm": False,
         "supports_vlm": False,
         "supports_stt": True,
@@ -236,7 +246,7 @@ def infer_stt_mode(
     low_model = (model or "").strip().lower()
     if pid == "doubao_speech":
         return "doubao_asr"
-    if pid == "deepseek" or is_deepseek_base_url(base_url):
+    if (pid == "deepseek" and (not base_url.strip() or is_deepseek_base_url(base_url))) or is_deepseek_base_url(base_url):
         return "deepseek_asr"
     for item in PROVIDER_PRESETS.get(pid, {}).get("recommended_stt") or []:
         if isinstance(item, dict) and str(item.get("model") or "").strip().lower() == low_model:
@@ -249,6 +259,30 @@ def infer_stt_mode(
         return "chat_audio"
     if pid == "custom" and fallback_mode in ("chat_audio", "transcriptions"):
         return fallback_mode  # type: ignore[return-value]
+    return "transcriptions"
+
+
+def infer_override_stt_mode(
+    model: str,
+    base_url: str,
+    *,
+    explicit_mode: str = "",
+    default_mode: str = "",
+    url_changed: bool = False,
+) -> Literal["deepseek_asr", "doubao_asr", "chat_audio", "transcriptions"]:
+    """Infer ASR protocol for override/draft targets; URL changes never inherit old provider protocols."""
+    exp = (explicit_mode or "").strip()
+    if exp in ("deepseek_asr", "doubao_asr", "chat_audio", "transcriptions"):
+        return exp  # type: ignore[return-value]
+    if is_deepseek_base_url(base_url):
+        return "deepseek_asr"
+    low = (model or "").strip().lower()
+    if any(k in low for k in ("omni", "gemini-", "gpt-4o-audio")):
+        return "chat_audio"
+    if url_changed:
+        return "transcriptions"
+    if default_mode in ("deepseek_asr", "doubao_asr", "chat_audio", "transcriptions"):
+        return default_mode  # type: ignore[return-value]
     return "transcriptions"
 
 
@@ -443,6 +477,30 @@ DOUBAO_TTS_VOICES_V2: list[dict[str, str]] = [
 
 DOUBAO_TTS_VOICES: list[dict[str, str]] = DOUBAO_TTS_VOICES_V2
 
+FISH_TTS_MODELS: list[dict[str, str]] = [
+    {"id": "s3-pro-free", "name": "s3-pro-free（S3 Pro 活动限时免费一个月）"},
+]
+
+FISH_TTS_VOICES_EN: list[dict[str, str]] = [
+    {"id": "", "name": "模型默认音色（不指定 reference_id）"},
+    {"id": "bf322df2096a46f18c579d0baa36f41d", "name": "Adrian（官方英语男声 · 沉稳可靠推荐）"},
+    {"id": "536d3a5e000945adb7038665781a4aca", "name": "Ethan（官方英语男声 · 清晰自然）"},
+    {"id": "79d0bd3e4e5444b18f7b6d89b5927bf1", "name": "Jordan（官方英语男声 · 有力干脆）"},
+    {"id": "933563129e564b19a115bedd57b7406a", "name": "Sarah（官方英语女声 · 最热门自然）"},
+    {"id": "9a9cf47702da476aa4629e2506d4a857", "name": "Hannah（官方英语女声 · 对话流畅）"},
+    {"id": "e3cd384158934cc9a01029cd7d278634", "name": "Laura（官方英语女声 · 自信清晰）"},
+]
+
+FISH_TTS_VOICES_RU: list[dict[str, str]] = [
+    {"id": "", "name": "复用英语音色 / 模型默认"},
+    {"id": "b871e425b6c0442baa5cf73f6c336bbe", "name": "Artyom / Артём（官方俄语男声 · 清晰自信推荐）"},
+    {"id": "de9a2c99fcee4dfbbaec90327eab36d8", "name": "Egor / Егор（官方俄语男声 · 冷静沉稳）"},
+    {"id": "2911dfe1c9d54419b24ed8c4a1489355", "name": "Dmitri / Дмитрий（官方俄语男声 · 干脆利落）"},
+    {"id": "bf75c2e80b0e441485eeec20330a75fa", "name": "Polina / Полина（官方俄语女声 · 清晰自信）"},
+    {"id": "911cdc7841634850ba72d88f5ed8c576", "name": "Kira / Кира（官方俄语女声 · 明亮自然）"},
+    {"id": "7adab54c80d34cba8c11463ab1502c9a", "name": "Maria / Мария（官方俄语女声 · 标准清晰）"},
+]
+
 
 class QuickPhrase(BaseModel):
     id: str
@@ -518,8 +576,6 @@ class ScreenRegion(BaseModel):
 class ProviderCredential(BaseModel):
     base_url: str = ""
     api_key: str = ""
-    app_id: str = ""
-    auth_mode: Literal["api_key", "legacy_app"] = "api_key"
 
     @field_validator("base_url")
     @classmethod
@@ -532,8 +588,6 @@ def _default_providers() -> dict[str, ProviderCredential]:
         pid: ProviderCredential(
             base_url=str(meta.get("base_url", "")),
             api_key="",
-            app_id="",
-            auth_mode="api_key",
         )
         for pid, meta in PROVIDER_PRESETS.items()
     }
@@ -614,11 +668,8 @@ class VoiceOutConfig(BaseModel):
     monitor_device_index: int | None = None
     monitor_device_name: str = ""
     enable_local_monitor: bool = True
-    tts_engine: Literal["deepseek_tts", "doubao_tts", "edge_tts"] = "deepseek_tts"
+    tts_engine: Literal["deepseek_tts", "doubao_tts", "fish_tts", "edge_tts"] = "deepseek_tts"
     deepseek_tts_voice: Literal["tide", "stella"] = "tide"
-    doubao_tts_auth_mode: Literal["api_key", "legacy_app"] = "api_key"
-    doubao_tts_app_id: str = ""
-    doubao_tts_access_key: str = ""
     doubao_tts_resource_id: Literal["seed-tts-3.0", "seed-tts-2.0"] = "seed-tts-2.0"
     doubao_tts_voice: str = "en_male_tim_uranus_bigtts"
     doubao_tts_voice_ru: str = "zh_male_m191_uranus_bigtts"
@@ -627,7 +678,49 @@ class VoiceOutConfig(BaseModel):
     doubao_tts_speech_rate: int = Field(default=0, ge=-50, le=100)
     doubao_tts_loudness_rate: int = Field(default=0, ge=-50, le=100)
     doubao_tts_pitch: int = Field(default=0, ge=-12, le=12)
+    fish_tts_base_url: str = "https://api.fish.audio"
+    fish_tts_api_key: str = ""
+    fish_tts_model: str = "s3-pro-free"
+    fish_tts_reference_id: str = ""
+    fish_tts_reference_id_ru: str = ""
+    fish_tts_emotion: str = ""
+    fish_tts_speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    fish_tts_volume: int = Field(default=0, ge=-20, le=20)
+    fish_tts_temperature: float = Field(default=0.7, ge=0.0, le=1.0)
+    fish_tts_top_p: float = Field(default=0.7, ge=0.0, le=1.0)
+    fish_tts_latency: Literal["balanced", "normal"] = "balanced"
+    fish_tts_chunk_length: int = Field(default=200, ge=100, le=300)
+    fish_tts_normalize: bool = True
+    fish_tts_mp3_bitrate: Literal[64, 128, 192] = 128
     tts_voice: str = "en-US-AndrewNeural"
+
+    @field_validator("fish_tts_base_url", mode="before")
+    @classmethod
+    def _validate_fish_tts_base_url(cls, val: Any) -> str:
+        cleaned = str(val or "").strip()
+        if not cleaned:
+            return "https://api.fish.audio"
+        return validate_api_base_url(cleaned).rstrip("/")
+
+    @field_validator("fish_tts_model", mode="before")
+    @classmethod
+    def _normalize_fish_tts_model(cls, val: Any) -> str:
+        return str(val or "").strip() or "s3-pro-free"
+
+    @field_validator("fish_tts_latency", mode="before")
+    @classmethod
+    def _normalize_fish_tts_latency(cls, val: Any) -> str:
+        s = str(val or "").strip().lower()
+        return s if s in ("balanced", "normal") else "balanced"
+
+    @field_validator("fish_tts_mp3_bitrate", mode="before")
+    @classmethod
+    def _normalize_fish_tts_bitrate(cls, val: Any) -> int:
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            return 128
+        return n if n in (64, 128, 192) else 128
 
     @field_validator("doubao_tts_resource_id", mode="before")
     @classmethod
@@ -678,8 +771,8 @@ class AppConfig(BaseModel):
 
 
 class ConfigManager:
-    def __init__(self, path: Path = CONFIG_PATH) -> None:
-        self.path = path
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = CONFIG_PATH if path is None else path
         self._lock = threading.RLock()
         self.load_warnings: list[str] = []
         self._preserved_ciphertexts: dict[str, str] = {}
@@ -708,6 +801,30 @@ class ConfigManager:
                     container[field] = plain
 
         api_sec = raw.get("api")
+        vo_sec = raw.get("voice_out")
+        providers = api_sec.get("providers") if isinstance(api_sec, dict) else None
+        ds = providers.get("doubao_speech") if isinstance(providers, dict) else None
+        provider_legacy = isinstance(ds, dict) and ds.get("auth_mode") == "legacy_app"
+        voice_legacy = isinstance(vo_sec, dict) and vo_sec.get("doubao_tts_auth_mode") == "legacy_app"
+        if provider_legacy or voice_legacy:
+            # 先处置旧鉴权，再做解密保护或顶层镜像迁移，否则旧 Token 可能作为新 Key 复活。
+            needs_migration = True
+            self.load_warnings.append("旧版 AppID+Access Token 模式已移除，请前往「设置 → API Key 管理 → 火山豆包语音」填写新版 X-Api-Key。")
+            # 两个旧槽位可能保存同一 Token（含分别加密的镜像）。只保留独立的新凭证。
+            voice_key = vo_sec.get("doubao_tts_access_key") if isinstance(vo_sec, dict) else None
+            provider_key = ds.get("api_key") if isinstance(ds, dict) else None
+            same_token = False
+            if isinstance(voice_key, str) and voice_key and isinstance(provider_key, str) and provider_key:
+                voice_plain, voice_ok = decrypt_secret_checked(voice_key)
+                provider_plain, provider_ok = decrypt_secret_checked(provider_key)
+                same_token = voice_key == provider_key or (voice_ok and provider_ok and voice_plain == provider_plain)
+            if provider_legacy or same_token:
+                ds.pop("api_key", None)
+            if voice_legacy or same_token:
+                vo_sec.pop("doubao_tts_access_key", None)
+            if isinstance(api_sec, dict) and api_sec.get("preset") == "doubao_speech":
+                # 顶层是当前厂商的兼容镜像，不是独立的新凭证。
+                api_sec["api_key"] = ds.get("api_key", "") if isinstance(ds, dict) else ""
         if isinstance(api_sec, dict):
             _handle(api_sec, "api")
             providers = api_sec.get("providers")
@@ -720,17 +837,37 @@ class ConfigManager:
                 if isinstance(ov, dict):
                     _handle(ov, ov_name)
 
-        vo_sec = raw.get("voice_out")
         if isinstance(vo_sec, dict):
-            _handle(vo_sec, "voice_out:doubao_tts", "doubao_tts_access_key")
+            _handle(vo_sec, "voice_out:fish_tts", "fish_tts_api_key")
+            # 一次性迁移旧版 voice_out.doubao_tts_access_key 至 api.providers.doubao_speech。
+            legacy_ds_key = vo_sec.get("doubao_tts_access_key")
+            if isinstance(legacy_ds_key, str) and legacy_ds_key.strip():
+                provs_raw = raw.setdefault("api", {}).setdefault("providers", {})
+                ds_raw = provs_raw.setdefault("doubao_speech", {})
+                has_new_key = isinstance(ds_raw, dict) and isinstance(ds_raw.get("api_key"), str) and bool(ds_raw["api_key"].strip())
+                if not has_new_key and "provider:doubao_speech" not in self._preserved_ciphertexts:
+                    plain, ok = decrypt_secret_checked(legacy_ds_key)
+                    if not ok:
+                        self._preserved_ciphertexts["provider:doubao_speech"] = legacy_ds_key
+                        self.load_warnings.append(
+                            "配置项 [provider:doubao_speech] 的 API Key 密文解密失败（可能更换了 Windows 用户或重装系统），"
+                            "已保留原密文未覆盖，请在「设置 → 模型设置」中重新填写。"
+                        )
+                    elif plain.strip():
+                        self._preserved_ciphertexts.pop("provider:doubao_speech", None)
+                        if isinstance(ds_raw, dict):
+                            ds_raw["api_key"] = plain
+                    needs_migration = True
         return needs_migration
 
-    def _encrypt_dump_keys(self, data: dict[str, Any]) -> dict[str, Any]:
+    def _encrypt_dump_keys(self, data: dict[str, Any]) -> tuple[dict[str, Any], set[str]]:
+        replaced_slots: set[str] = set()
+
         def _handle(container: dict[str, Any], slot: str, field: str = "api_key") -> None:
             val = container.get(field)
             if isinstance(val, str) and val.strip():
                 container[field] = encrypt_secret(val)
-                self._preserved_ciphertexts.pop(slot, None)
+                replaced_slots.add(slot)
             elif slot in self._preserved_ciphertexts:
                 container[field] = self._preserved_ciphertexts[slot]
 
@@ -749,8 +886,8 @@ class ConfigManager:
 
         vo_sec = data.get("voice_out")
         if isinstance(vo_sec, dict):
-            _handle(vo_sec, "voice_out:doubao_tts", "doubao_tts_access_key")
-        return data
+            _handle(vo_sec, "voice_out:fish_tts", "fish_tts_api_key")
+        return data, replaced_slots
 
     def _backup_corrupted_file(self, exc: Exception) -> None:
         try:
@@ -770,7 +907,8 @@ class ConfigManager:
         changed = False
         pid = cfg.api.preset if cfg.api.preset in PROVIDER_PRESETS else "custom"
         cred = cfg.api.providers.get(pid)
-        if cfg.api.api_key.strip() and cred is not None and not cred.api_key.strip():
+        if (cfg.api.api_key.strip() and cred is not None and not cred.api_key.strip()
+                and f"provider:{pid}" not in self._preserved_ciphertexts):
             cred.api_key = cfg.api.api_key
             if cfg.api.base_url.strip():
                 cred.base_url = cfg.api.base_url
@@ -784,20 +922,6 @@ class ConfigManager:
         if not cfg.api.stt_provider:
             cfg.api.stt_provider = pid
             changed = True
-        ds_cred = cfg.api.providers.get("doubao_speech")
-        if ds_cred is not None:
-            if cfg.voice_out.doubao_tts_access_key.strip() and not ds_cred.api_key.strip():
-                ds_cred.api_key = cfg.voice_out.doubao_tts_access_key.strip()
-                changed = True
-            elif ds_cred.api_key.strip() and not cfg.voice_out.doubao_tts_access_key.strip():
-                cfg.voice_out.doubao_tts_access_key = ds_cred.api_key.strip()
-                changed = True
-            if cfg.voice_out.doubao_tts_app_id.strip() and not ds_cred.app_id.strip():
-                ds_cred.app_id = cfg.voice_out.doubao_tts_app_id.strip()
-                changed = True
-            elif ds_cred.app_id.strip() and not cfg.voice_out.doubao_tts_app_id.strip():
-                cfg.voice_out.doubao_tts_app_id = ds_cred.app_id.strip()
-                changed = True
         return changed
 
     def _load(self) -> AppConfig:
@@ -811,6 +935,8 @@ class ConfigManager:
                         needs_migration = True
                     if needs_migration:
                         self.save(cfg)
+                    else:
+                        self.config = cfg
                     return cfg
                 except Exception as exc:
                     self._backup_corrupted_file(exc)
@@ -819,12 +945,32 @@ class ConfigManager:
             self.save(cfg)
             return cfg
 
-    def save(self, cfg: AppConfig | None = None) -> AppConfig:
+    def save(
+        self,
+        cfg: AppConfig | None = None,
+        *,
+        clear_preserved_slots: Iterable[str] = (),
+    ) -> AppConfig:
         with self._lock:
-            if cfg is not None:
-                self.config = cfg
+            target_cfg = cfg if cfg is not None else self.config
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            disk_payload = self._encrypt_dump_keys(self.config.model_dump())
+            disk_payload, replaced_slots = self._encrypt_dump_keys(target_cfg.model_dump())
+            # 对显式清空的槽位，本次序列化不应写回旧的坏密文。
+            clear_set = set(clear_preserved_slots)
+            for slot in clear_set - replaced_slots:
+                if slot == "api" and isinstance(disk_payload.get("api"), dict):
+                    disk_payload["api"]["api_key"] = ""
+                elif slot.startswith("provider:") and isinstance(disk_payload.get("api"), dict):
+                    pid = slot.split(":", 1)[1]
+                    provs = disk_payload["api"].get("providers")
+                    if isinstance(provs, dict) and isinstance(provs.get(pid), dict):
+                        provs[pid]["api_key"] = ""
+                elif slot in ("vlm_override", "stt_override", "llm_override") and isinstance(disk_payload.get("api"), dict):
+                    ov = disk_payload["api"].get(slot)
+                    if isinstance(ov, dict):
+                        ov["api_key"] = ""
+                elif slot == "voice_out:fish_tts" and isinstance(disk_payload.get("voice_out"), dict):
+                    disk_payload["voice_out"]["fish_tts_api_key"] = ""
             serialized = json.dumps(disk_payload, ensure_ascii=False, indent=2)
 
             fd, tmp_name = tempfile.mkstemp(
@@ -838,13 +984,25 @@ class ConfigManager:
                     fh.write(serialized)
                     fh.flush()
                     os.fsync(fh.fileno())
-                os.replace(tmp_path, self.path)
+                for attempt in range(4):
+                    try:
+                        os.replace(tmp_path, self.path)
+                        break
+                    except PermissionError:
+                        if attempt >= 3:
+                            raise
+                        import time
+                        time.sleep(0.03)
             except Exception:
                 try:
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
                 raise
+            # 仅在落盘彻底成功后才提交内存配置与清理坏密文保护槽。
+            self.config = target_cfg
+            for slot in clear_set | replaced_slots:
+                self._preserved_ciphertexts.pop(slot, None)
             return self.config
 
     def public_dump(self) -> dict[str, Any]:
@@ -865,54 +1023,94 @@ class ConfigManager:
                     ov["api_key"] = mask_secret(str(ov.get("api_key") or ""))
         vo_sec = data.get("voice_out")
         if isinstance(vo_sec, dict):
-            vo_sec["doubao_tts_access_key"] = mask_secret(str(vo_sec.get("doubao_tts_access_key") or ""))
+            vo_sec["fish_tts_api_key"] = mask_secret(str(vo_sec.get("fish_tts_api_key") or ""))
         return data
 
-    def _strip_masked_keys(self, patch: dict[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:
-        """Remove masked API key placeholders from patch; returns (cleaned, cleared_slots, cleared_providers)."""
+    def _strip_masked_keys(self, patch: dict[str, Any]) -> tuple[dict[str, Any], list[str], set[str]]:
+        """按原始补丁记录清空和重填意图；不能用新旧密钥的值是否相等推断是否重填。"""
         cleaned = copy.deepcopy(patch)
-        cleared_slots: list[str] = []
-        cleared_providers: list[str] = []
-        api_sec = cleaned.get("api")
-        if isinstance(api_sec, dict):
-            if "api_key" in api_sec:
-                val = api_sec["api_key"]
-                if isinstance(val, str) and is_masked_secret(val):
-                    del api_sec["api_key"]
-                elif isinstance(val, str) and not val.strip():
-                    cleared_slots.append("api")
-            providers = api_sec.get("providers")
+        cleared: list[str] = []
+        explicit: set[str] = set()
+
+        def inspect(container: Any, slot: str, field: str = 'api_key') -> None:
+            if not isinstance(container, dict) or not isinstance(value := container.get(field), str):
+                return
+            if is_masked_secret(value):
+                del container[field]
+            elif value.strip(" "):
+                explicit.add(slot)
+            else:
+                container[field] = ''
+                cleared.append(slot)
+
+        api = cleaned.get('api')
+        if isinstance(api, dict):
+            inspect(api, 'api')
+            providers = api.get('providers')
             if isinstance(providers, dict):
                 for pid, cred in providers.items():
-                    if isinstance(cred, dict) and "api_key" in cred:
-                        val = cred["api_key"]
-                        if isinstance(val, str) and is_masked_secret(val):
-                            del cred["api_key"]
-                        elif isinstance(val, str) and not val.strip():
-                            cleared_slots.append(f"provider:{pid}")
-                            cleared_providers.append(pid)
-            for ov_name in ("vlm_override", "stt_override", "llm_override"):
-                ov = api_sec.get(ov_name)
-                if isinstance(ov, dict) and "api_key" in ov:
-                    val = ov["api_key"]
-                    if isinstance(val, str) and is_masked_secret(val):
-                        del ov["api_key"]
-                    elif isinstance(val, str) and not val.strip():
-                        cleared_slots.append(ov_name)
-        vo_sec = cleaned.get("voice_out")
-        if isinstance(vo_sec, dict) and "doubao_tts_access_key" in vo_sec:
-            val = vo_sec["doubao_tts_access_key"]
-            if isinstance(val, str) and is_masked_secret(val):
-                del vo_sec["doubao_tts_access_key"]
-            elif isinstance(val, str) and not val.strip():
-                cleared_slots.append("voice_out:doubao_tts")
-        return cleaned, cleared_slots, cleared_providers
+                    inspect(cred, f'provider:{pid}')
+            for name in ('llm_override', 'vlm_override', 'stt_override'):
+                inspect(api.get(name), name)
+        inspect(cleaned.get('voice_out'), 'voice_out:fish_tts', 'fish_tts_api_key')
+        return cleaned, cleared, explicit
+
+    def _isolate_changed_targets(self, updated: AppConfig, cleared: list[str], explicit: set[str]) -> None:
+        """跨地址只保留本次明确填写的密钥，包括值恰与旧密钥相同的情况。"""
+        old = self.config
+        def provider_url(cfg: AppConfig, pid: str) -> str:
+            return self._resolve_provider_conn(cfg, pid)[0]
+
+        for pid, cred in updated.api.providers.items():
+            before = old.api.providers.get(pid)
+            if before is None:
+                continue
+            moved = provider_url(old, pid) != provider_url(updated, pid)
+            if pid == 'doubao_speech':
+                # 语音服务对空地址使用官方预设，与通用厂商的顶层地址回填不同。
+                default = PROVIDER_PRESETS[pid]['base_url']
+                moved |= (before.base_url or default).rstrip('/') != (cred.base_url or default).rstrip('/')
+            if not moved:
+                continue
+            if f'provider:{pid}' not in explicit:
+                cred.api_key = ''
+                cleared.append(f'provider:{pid}')
+                if pid == updated.api.preset:
+                    updated.api.api_key = ''
+                    cleared.append('api')
+
+        for kind in ('llm', 'vlm', 'stt'):
+            slot = f'{kind}_override'
+            before, after = getattr(old.api, slot), getattr(updated.api, slot)
+            old_url = before.base_url or provider_url(old, getattr(old.api, f'{kind}_provider'))
+            new_url = after.base_url or provider_url(updated, getattr(updated.api, f'{kind}_provider'))
+            if old_url.rstrip('/') != new_url.rstrip('/') and slot not in explicit:
+                after.api_key = ''
+                cleared.append(slot)
+        if old.voice_out.fish_tts_base_url.rstrip('/') != updated.voice_out.fish_tts_base_url.rstrip('/'):
+            if 'voice_out:fish_tts' not in explicit:
+                updated.voice_out.fish_tts_api_key = ''
+                cleared.append('voice_out:fish_tts')
+        if old.api.preset != updated.api.preset and not updated.api.api_key:
+            cleared.append('api')
+
+    def preview(self, patch: dict[str, Any]) -> 'ConfigManager':
+        # 私有配置快照复用保存时的校验、掩码与镜像合并，不写磁盘或修改运行中的配置。
+        with self._lock:
+            view = copy.copy(self)
+            view.config, _ = self._prepare_update(patch)
+            return view
 
     def update(self, patch: dict[str, Any]) -> AppConfig:
         with self._lock:
+            updated, cleared_slots = self._prepare_update(patch)
+            return self.save(updated, clear_preserved_slots=cleared_slots)
+
+    def _prepare_update(self, patch: dict[str, Any]) -> tuple[AppConfig, list[str]]:
+        with self._lock:
             prev_preset = self.config.api.preset
             merged = self.config.model_dump()
-            cleaned, cleared_slots, cleared_providers = self._strip_masked_keys(patch)
+            cleaned, cleared_slots, explicit = self._strip_masked_keys(patch)
             _deep_merge(merged, cleaned)
             # Keep top-level legacy api_key & active provider vault strictly synchronized
             api_patch = cleaned.get("api")
@@ -935,49 +1133,28 @@ class ConfigManager:
                 if "api_key" in api_patch and not active_prov_patched_key:
                     # Caller explicitly updated or cleared legacy top-level api_key -> sync into active provider
                     active_cred["api_key"] = str(api_patch["api_key"] or "")
-                else:
+                    if "api" in explicit:
+                        explicit.add(f"provider:{active_preset}")
+                    if not active_cred["api_key"].strip() and f"provider:{active_preset}" not in cleared_slots:
+                        cleared_slots.append(f"provider:{active_preset}")
+                elif active_preset != prev_preset or active_prov_patched_key:
                     # Preset switched, vault edited, or masked top-level api_key stripped -> mirror active provider's key
                     api_merged["api_key"] = str(active_cred.get("api_key") or "")
+                    if active_prov_patched_key and api_merged["api_key"] and "api" in cleared_slots:
+                        # 厂商槽优先；同一请求中空的旧顶层字段不能在落盘时删掉新镜像。
+                        cleared_slots.remove("api")
 
                 if active_preset != prev_preset and "base_url" not in api_patch:
                     default_url = str(PROVIDER_PRESETS.get(active_preset, {}).get("base_url", ""))
                     api_merged["base_url"] = str(active_cred.get("base_url") or default_url)
 
-                if active_preset in cleared_providers and not active_cred.get("api_key"):
+                if f"provider:{active_preset}" in cleared_slots and not active_cred.get("api_key"):
                     api_merged["api_key"] = ""
                     cleared_slots.append("api")
 
-            # Synchronize Doubao Speech credentials seamlessly between api.providers['doubao_speech'] & voice_out
-            vo_patch = cleaned.get("voice_out")
-            prov_patch_all = api_patch.get("providers") if isinstance(api_patch, dict) else None
-            ds_prov_patch = prov_patch_all.get("doubao_speech") if isinstance(prov_patch_all, dict) else None
-            ds_cred_merged = merged.setdefault("api", {}).setdefault("providers", {}).setdefault(
-                "doubao_speech",
-                {"base_url": str(PROVIDER_PRESETS["doubao_speech"]["base_url"]), "api_key": "", "app_id": ""},
-            )
-            vo_merged = merged.setdefault("voice_out", {})
-            if isinstance(ds_prov_patch, dict):
-                if "api_key" in ds_prov_patch and not (isinstance(vo_patch, dict) and "doubao_tts_access_key" in vo_patch):
-                    vo_merged["doubao_tts_access_key"] = str(ds_cred_merged.get("api_key") or "")
-                if "app_id" in ds_prov_patch and not (isinstance(vo_patch, dict) and "doubao_tts_app_id" in vo_patch):
-                    vo_merged["doubao_tts_app_id"] = str(ds_cred_merged.get("app_id") or "")
-                if "auth_mode" in ds_prov_patch and not (isinstance(vo_patch, dict) and "doubao_tts_auth_mode" in vo_patch):
-                    vo_merged["doubao_tts_auth_mode"] = str(ds_cred_merged.get("auth_mode") or "api_key")
-            if isinstance(vo_patch, dict):
-                if "doubao_tts_access_key" in vo_patch and not (isinstance(ds_prov_patch, dict) and "api_key" in ds_prov_patch):
-                    ds_cred_merged["api_key"] = str(vo_merged.get("doubao_tts_access_key") or "")
-                if "doubao_tts_app_id" in vo_patch and not (isinstance(ds_prov_patch, dict) and "app_id" in ds_prov_patch):
-                    ds_cred_merged["app_id"] = str(vo_merged.get("doubao_tts_app_id") or "")
-                if "doubao_tts_auth_mode" in vo_patch and not (isinstance(ds_prov_patch, dict) and "auth_mode" in ds_prov_patch):
-                    ds_cred_merged["auth_mode"] = str(vo_merged.get("doubao_tts_auth_mode") or "api_key")
-            if "voice_out:doubao_tts" in cleared_slots and "provider:doubao_speech" not in cleared_slots:
-                cleared_slots.append("provider:doubao_speech")
-            if "provider:doubao_speech" in cleared_slots and "voice_out:doubao_tts" not in cleared_slots:
-                cleared_slots.append("voice_out:doubao_tts")
             updated = AppConfig.model_validate(merged)
-            for slot in cleared_slots:
-                self._preserved_ciphertexts.pop(slot, None)
-            return self.save(updated)
+            self._isolate_changed_targets(updated, cleared_slots, explicit)
+            return updated, cleared_slots
 
     def add_ocr_region(self, region: ScreenRegion) -> AppConfig:
         with self._lock:
@@ -1014,28 +1191,32 @@ class ConfigManager:
         url = (cred.base_url.strip() if cred and cred.base_url else "") or (
             cfg.api.base_url.strip() if pid == cfg.api.preset else ""
         ) or preset_url
-        key = (cred.api_key.strip() if cred and cred.api_key else "") or (
-            cfg.api.api_key.strip() if pid == cfg.api.preset else ""
+        # 原始控制字符必须抵达鉴权校验，不可提前用 strip() 悄悄修剪。
+        key = (cred.api_key.strip(" ") if cred else "") or (
+            cfg.api.api_key.strip(" ") if pid == cfg.api.preset else ""
         )
         return url.rstrip("/"), key
 
     def probe_target(self, capability: str, provider: str | None = None, *,
                      base_url: str | None = None, api_key: str | None = None) -> tuple[str, str]:
         """测试请求只允许向已配置的目标地址复用该目标的密钥。"""
+        with self._lock:
+            cfg = self.config
         if (provider or '').strip():
-            saved_url, saved_key = self._resolve_provider_conn(self.config, provider.strip())
+            saved_url, saved_key = self._resolve_provider_conn(cfg, provider.strip())
         elif capability == 'doubao':
-            saved_url, _, saved_key, _ = self.resolve_doubao_speech()
+            saved_url, saved_key = self.resolve_doubao_speech()
         else:
             resolve = {'llm': self.resolve_llm, 'vlm': self.resolve_vlm, 'stt': self.resolve_stt}
             saved_url, saved_key = resolve[capability]()[:2]
         target = validate_api_base_url((base_url or '').strip() or saved_url).rstrip('/')
         if not target:
             raise ValueError('该厂商尚未配置 API 地址')
-        key = (api_key or '').strip()
-        if not key or is_masked_secret(key):
+        key = api_key or ''
+        if api_key is None or is_masked_secret(api_key):
             # 即使厂商名相同，草稿地址改变后也不能沿用原地址的凭证。
             key = saved_key if target == saved_url.rstrip('/') else ''
+        key = validate_header_secret(key)
         if not key:
             raise ValueError('该目标地址尚未配置 API Key，请先填写后再测试')
         return target, key
@@ -1054,6 +1235,7 @@ class ConfigManager:
             cfg = self.config
         ov = cfg.api.llm_override
         if ov.enabled:
+            validate_header_secret(ov.api_key)
             base_url, base_key = self._resolve_provider_conn(cfg, cfg.api.llm_provider)
             base_url, base_key = self._override_connection(base_url, base_key, ov)
             return (
@@ -1069,6 +1251,7 @@ class ConfigManager:
             cfg = self.config
         ov = cfg.api.vlm_override
         if ov.enabled:
+            validate_header_secret(ov.api_key)
             base_url, base_key = self._resolve_provider_conn(cfg, cfg.api.vlm_provider)
             base_url, base_key = self._override_connection(base_url, base_key, ov)
             return (
@@ -1085,17 +1268,20 @@ class ConfigManager:
         ov = cfg.api.stt_override
         base_url, key = self._resolve_provider_conn(cfg, cfg.api.stt_provider)
         if ov.enabled:
+            validate_header_secret(ov.api_key)
             resolved_url, resolved_key = self._override_connection(base_url, key, ov)
-            if ov.stt_mode:
-                mode = ov.stt_mode
-            elif cfg.api.stt_mode == "deepseek_asr" and not is_deepseek_base_url(resolved_url):
-                mode = "transcriptions"
-            else:
-                mode = cfg.api.stt_mode
+            model = ov.model.strip() or cfg.api.stt_model
+            mode = infer_override_stt_mode(
+                model,
+                resolved_url,
+                explicit_mode=ov.stt_mode,
+                default_mode=cfg.api.stt_mode,
+                url_changed=(resolved_url.rstrip("/") != base_url.rstrip("/")),
+            )
             return (
                 resolved_url,
                 resolved_key,
-                ov.model or cfg.api.stt_model,
+                model,
                 mode,
             )
         mode = infer_stt_mode(
@@ -1106,39 +1292,42 @@ class ConfigManager:
         )
         return base_url, key, cfg.api.stt_model, mode
 
-    def resolve_doubao_speech(self) -> tuple[str, str, str, Literal["api_key", "legacy_app"]]:
-        """Resolve unified (base_url, app_id, access_key, auth_mode) for Volcengine Doubao Speech (ASR & TTS)."""
+    def resolve_doubao_speech(self) -> tuple[str, str]:
+        """Resolve unified (base_url, api_key) for Volcengine Doubao Speech (ASR & TTS)."""
         with self._lock:
             cfg = self.config
         cred = cfg.api.providers.get("doubao_speech")
         default_url = str(PROVIDER_PRESETS["doubao_speech"]["base_url"]).rstrip("/")
         url = (cred.base_url.strip() if cred and cred.base_url else "") or default_url
-        app_id = (cred.app_id.strip() if cred and cred.app_id else "") or cfg.voice_out.doubao_tts_app_id.strip()
-        access_key = (cred.api_key.strip() if cred and cred.api_key else "") or cfg.voice_out.doubao_tts_access_key.strip()
-        auth_mode: Literal["api_key", "legacy_app"] = (
-            cred.auth_mode if cred and cred.auth_mode in ("api_key", "legacy_app") else cfg.voice_out.doubao_tts_auth_mode
-        )
-        return url.rstrip("/"), app_id, access_key, auth_mode
+        access_key = cred.api_key if cred else ""
+        return url.rstrip("/"), access_key
 
     def resolve_deepseek_tts(self) -> tuple[str, str]:
         """Resolve DeepSeek credentials specifically for /tools/tts even if LLM uses another provider."""
         with self._lock:
             cfg = self.config
         cred = cfg.api.providers.get("deepseek")
-        if cred and cred.api_key.strip():
+        if cred and cred.api_key.strip(" "):
             url = (cred.base_url.strip() or str(PROVIDER_PRESETS["deepseek"]["base_url"])).rstrip("/")
-            return url, cred.api_key.strip()
+            return url, cred.api_key
         llm_url, llm_key, _ = self.resolve_llm()
         if llm_key.strip() and is_deepseek_base_url(llm_url):
-            return llm_url, llm_key.strip()
+            return llm_url, llm_key
         return str(PROVIDER_PRESETS["deepseek"]["base_url"]).rstrip("/"), ""
+
+    def resolve_fish_tts(self) -> tuple[str, str]:
+        """Resolve (base_url, api_key) for Fish Audio TTS."""
+        with self._lock:
+            vo = self.config.voice_out
+        url = (vo.fish_tts_base_url or "https://api.fish.audio").strip().rstrip("/")
+        return url, vo.fish_tts_api_key
 
     def has_any_api_key(self) -> bool:
         with self._lock:
             cfg = self.config
         if cfg.api.api_key.strip():
             return True
-        if cfg.voice_out.doubao_tts_access_key.strip():
+        if cfg.voice_out.fish_tts_api_key.strip():
             return True
         if any(c.api_key.strip() for c in cfg.api.providers.values()):
             return True

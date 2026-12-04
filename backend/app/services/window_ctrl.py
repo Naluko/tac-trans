@@ -108,6 +108,29 @@ else:
     _SHELL32 = None
 
 
+def enable_per_monitor_dpi_awareness() -> None:
+    """Enable Per-Monitor v2 DPI awareness before WebView2/mss initialization so physical coords align across monitors."""
+    if sys.platform != "win32":
+        return
+    if _USER32 is not None and hasattr(_USER32, "SetProcessDpiAwarenessContext"):
+        try:
+            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+            if _USER32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+        except Exception:
+            pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    if _USER32 is not None:
+        try:
+            _USER32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
 def compute_resized_rect(
     start_rect: tuple[int, int, int, int],
     dx: int,
@@ -224,11 +247,17 @@ def _apply_opacity(hwnd: int, opacity: float) -> float:
     GWL_EXSTYLE = -20
     WS_EX_LAYERED = 0x00080000
     LWA_ALPHA = 0x00000002
+    ctypes.set_last_error(0)
     ex_style = _USER32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    if ex_style == 0 and ctypes.get_last_error() != 0:
+        return 1.0
     if not (ex_style & WS_EX_LAYERED):
-        _USER32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED)
+        ctypes.set_last_error(0)
+        if _USER32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED) == 0 and ctypes.get_last_error() != 0:
+            return 1.0
     alpha = max(110, min(255, int(round(opacity * 255))))
-    _USER32.SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)
+    if not _USER32.SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA):
+        return 1.0
     return round(alpha / 255.0, 2)
 
 
@@ -255,29 +284,46 @@ def configure_overlay_window(
             pass
         _IS_MAXIMIZED = False
 
-    try:
-        _WEBVIEW_WINDOW.on_top = bool(overlay and topmost)
-    except Exception:
-        pass
-
     target_w = width if width is not None else (520 if overlay else 920)
     target_h = height if height is not None else (390 if overlay else 720)
+    want_topmost = bool(overlay and topmost)
+    errors: list[str] = []
+
     if target_w > 0 and target_h > 0:
         try:
             _WEBVIEW_WINDOW.resize(int(target_w), int(target_h))
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"resize: {exc}")
 
+    # 先 resize 后置顶，并在 Win32 上用 SetWindowPos(SWP_NOACTIVATE) 保证不丢 Z-order 且不抢夺游戏焦点。
     hwnd = hwnd or _get_webview_hwnd()
+    if sys.platform == "win32" and _USER32 is not None and hwnd:
+        HWND_TOPMOST = ctypes.c_void_p(-1)
+        HWND_NOTOPMOST = ctypes.c_void_p(-2)
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOACTIVATE = 0x0010
+        z_after = HWND_TOPMOST if want_topmost else HWND_NOTOPMOST
+        if not _USER32.SetWindowPos(hwnd, z_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE):
+            errors.append("SetWindowPos_topmost_failed")
+    else:
+        try:
+            _WEBVIEW_WINDOW.on_top = want_topmost
+        except Exception as exc:
+            errors.append(f"on_top: {exc}")
+
     applied_opacity = _apply_opacity(hwnd, opacity if overlay else 1.0) if hwnd else 1.0
-    return {
-        "ok": True,
+    result: dict[str, Any] = {
+        "ok": len(errors) == 0,
         "overlay": overlay,
-        "topmost": bool(overlay and topmost),
+        "topmost": want_topmost,
         "opacity": applied_opacity,
         "width": target_w,
         "height": target_h,
     }
+    if errors:
+        result["error"] = "; ".join(errors)
+    return result
 
 
 def start_window_resize(edge: str) -> dict[str, Any]:
@@ -301,64 +347,71 @@ def start_window_resize(edge: str) -> dict[str, Any]:
             return {"ok": False, "reason": "resize_in_progress"}
         _RESIZE_ACTIVE = True
 
-    rect = _RECT()
-    pt0 = _POINT()
-    if not _USER32.GetWindowRect(hwnd, ctypes.byref(rect)) or not _USER32.GetCursorPos(ctypes.byref(pt0)):
-        with _RESIZE_LOCK:
-            _RESIZE_ACTIVE = False
-        return {"ok": False, "reason": "win32_query_failed"}
-
-    start_rect = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
-    start_x, start_y = int(pt0.x), int(pt0.y)
     try:
-        dpi = int(_USER32.GetDpiForWindow(hwnd)) if hasattr(_USER32, "GetDpiForWindow") else 96
-        scale = max(1.0, dpi / 96.0)
-    except Exception:
-        scale = 1.0
-    min_w = int(round(360 * scale))
-    min_h = int(round(260 * scale))
-
-    def _worker() -> None:
-        global _RESIZE_ACTIVE
-        assert _USER32 is not None
-        VK_LBUTTON = 0x01
-        SWP_NOZORDER = 0x0004
-        SWP_NOACTIVATE = 0x0010
-        flags = SWP_NOZORDER | SWP_NOACTIVATE
-        prev = (
-            start_rect[0],
-            start_rect[1],
-            start_rect[2] - start_rect[0],
-            start_rect[3] - start_rect[1],
-        )
-        deadline = time.monotonic() + 60.0
-        pt = _POINT()
-        try:
-            while time.monotonic() < deadline:
-                if not (_USER32.GetAsyncKeyState(VK_LBUTTON) & 0x8000):
-                    break
-                if not _USER32.GetCursorPos(ctypes.byref(pt)):
-                    break
-                nxt = compute_resized_rect(
-                    start_rect,
-                    int(pt.x) - start_x,
-                    int(pt.y) - start_y,
-                    edge,
-                    min_w,
-                    min_h,
-                )
-                if nxt != prev:
-                    _USER32.SetWindowPos(hwnd, None, nxt[0], nxt[1], nxt[2], nxt[3], flags)
-                    prev = nxt
-                time.sleep(0.008)
-        except Exception:
-            pass
-        finally:
+        rect = _RECT()
+        pt0 = _POINT()
+        if not _USER32.GetWindowRect(hwnd, ctypes.byref(rect)) or not _USER32.GetCursorPos(ctypes.byref(pt0)):
             with _RESIZE_LOCK:
                 _RESIZE_ACTIVE = False
+            return {"ok": False, "reason": "win32_query_failed"}
 
-    threading.Thread(target=_worker, daemon=True).start()
-    return {"ok": True, "edge": edge}
+        start_rect = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        start_x, start_y = int(pt0.x), int(pt0.y)
+        try:
+            dpi = int(_USER32.GetDpiForWindow(hwnd)) if hasattr(_USER32, "GetDpiForWindow") else 96
+            scale = max(1.0, dpi / 96.0)
+        except Exception:
+            scale = 1.0
+        min_w = int(round(360 * scale))
+        min_h = int(round(260 * scale))
+        SM_SWAPBUTTON = 23
+        primary_vk = 0x02 if _USER32.GetSystemMetrics(SM_SWAPBUTTON) else 0x01
+
+        def _worker() -> None:
+            global _RESIZE_ACTIVE
+            assert _USER32 is not None
+            SWP_NOZORDER = 0x0004
+            SWP_NOACTIVATE = 0x0010
+            flags = SWP_NOZORDER | SWP_NOACTIVATE
+            prev = (
+                start_rect[0],
+                start_rect[1],
+                start_rect[2] - start_rect[0],
+                start_rect[3] - start_rect[1],
+            )
+            deadline = time.monotonic() + 60.0
+            pt = _POINT()
+            try:
+                while time.monotonic() < deadline:
+                    if not (_USER32.GetAsyncKeyState(primary_vk) & 0x8000):
+                        break
+                    if not _USER32.GetCursorPos(ctypes.byref(pt)):
+                        break
+                    nxt = compute_resized_rect(
+                        start_rect,
+                        int(pt.x) - start_x,
+                        int(pt.y) - start_y,
+                        edge,
+                        min_w,
+                        min_h,
+                    )
+                    if nxt != prev:
+                        if not _USER32.SetWindowPos(hwnd, None, nxt[0], nxt[1], nxt[2], nxt[3], flags):
+                            break
+                        prev = nxt
+                    time.sleep(0.008)
+            except Exception:
+                pass
+            finally:
+                with _RESIZE_LOCK:
+                    _RESIZE_ACTIVE = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "edge": edge}
+    except Exception as exc:
+        with _RESIZE_LOCK:
+            _RESIZE_ACTIVE = False
+        return {"ok": False, "reason": f"resize_start_failed: {exc}"}
 
 
 def perform_window_action(action: str) -> dict[str, Any]:

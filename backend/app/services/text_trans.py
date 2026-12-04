@@ -12,6 +12,7 @@ from app.providers.llm import LlmClient
 from app.ws_hub import WsHub
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_MAX_TEXT_CHARS = 4000
 
 
 async def _copy_result(text: str) -> dict[str, Any]:
@@ -37,6 +38,8 @@ class TextTransService:
         text = text.strip()
         if not text:
             raise ValueError("请输入要翻译的内容")
+        if len(text) > _MAX_TEXT_CHARS:
+            raise ValueError(f"输入文本过长（{len(text)} 字），请控制在 {_MAX_TEXT_CHARS} 字以内")
 
         res = await self.llm.translate_zh_to_target(text, style=style)
         target_text = res["target_text"]
@@ -66,6 +69,8 @@ class TextTransService:
         if not raw:
             await self.hub.broadcast("toast", {"level": "info", "message": "剪贴板为空，请先复制文字再按热键。"})
             return {"empty": True}
+        if len(raw) > _MAX_TEXT_CHARS:
+            raise ValueError(f"剪贴板文本过长（{len(raw)} 字），请控制在 {_MAX_TEXT_CHARS} 字以内")
 
         if CJK_RE.search(raw):
             item = await self.translate_zh_to_target(raw, style=style, copy_to_clipboard=True)
@@ -74,7 +79,8 @@ class TextTransService:
             return item
 
         res = await self.llm.translate_en_to_zh(raw)
-        copy_result = await _copy_result(res['zh'])
+        zh_text = (res.get("zh") or "").strip()
+        copy_result = await _copy_result(zh_text) if zh_text else {"copied": False}
         item = {
             "id": uuid.uuid4().hex[:10],
             "ts": datetime.now().strftime("%H:%M:%S"),

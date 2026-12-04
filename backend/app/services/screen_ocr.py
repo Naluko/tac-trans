@@ -166,10 +166,9 @@ def is_same_chat_message(
         if difflib.SequenceMatcher(None, sp_a, sp_b).ratio() < 0.75:
             return False
 
-    # Partial scrolled-off tail fragment (e.g. only "at church" left visible at top edge)
-    if not sp_a and 5 <= len(body_a) < len(body_b):
-        tail_window = body_b[-max(len(body_a) + 6, int(len(body_b) * 0.6)) :]
-        if body_b.endswith(body_a) or body_a in tail_window:
+    # Partial scrolled-off tail fragment (only for live screen top-edge match, strict suffix)
+    if in_screen and not sp_a and 5 <= len(body_a) < len(body_b):
+        if body_b.endswith(body_a):
             return True
 
     min_len = min(len(body_a), len(body_b))
@@ -231,8 +230,12 @@ class ScreenOcrService:
         self._raw_screen: list[tuple[str, str, str]] = []
         self._confirmed_screen: list[tuple[str, str]] = []
         self._retry: deque[tuple[str, str, float, int]] = deque(maxlen=60)
-        self._in_flight_lines: list[tuple[str, str]] = []
+        # 由任务拥有登记项；旧任务完成时不能按文本删除新选区的同文请求。
+        self._in_flight_lines: dict[asyncio.Task[Any], list[tuple[str, str]]] = {}
         self._empty_ocr_streak: int = 0
+        self._region_gen: int = 0
+        self._selector_proc: asyncio.subprocess.Process | None = None
+        self._active_scans: int = 0
         self._scan_lock = asyncio.Lock()
         self._llm_sem = asyncio.Semaphore(2)
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -248,6 +251,12 @@ class ScreenOcrService:
         self._retry.clear()
         self._in_flight_lines.clear()
         self._empty_ocr_streak = 0
+
+    def reset_region_state(self) -> None:
+        """Invalidate in-flight region baselines and clear dedup caches on region switch/delete."""
+        self._region_gen += 1
+        self._prev_gray = None
+        self.clear_dedup_cache()
 
     def _is_duplicate(self, entry: dict[str, str], now: float | None = None) -> bool:
         cur = time.monotonic() if now is None else now
@@ -324,8 +333,8 @@ class ScreenOcrService:
                 return True
 
         # 2. Anything currently queued/in-flight to cloud LLM
-        for inf_sp, inf_body in self._in_flight_lines:
-            if is_same_chat_message(sp, body, inf_sp, inf_body, in_screen=True):
+        for pairs in self._in_flight_lines.values():
+            if any(is_same_chat_message(sp, body, s, b, in_screen=True) for s, b in pairs):
                 return True
 
         # 云端异常只在退避窗口内跳过，过期后允许静态画面重试。
@@ -484,19 +493,28 @@ class ScreenOcrService:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            self._selector_proc = proc
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    ctypes.windll.user32.AllowSetForegroundWindow(proc.pid)
+                except Exception:
+                    pass
             stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=120)
             return _parse_selector_output(proc.returncode, stdout_bytes, stderr_bytes)
         except (asyncio.TimeoutError, asyncio.CancelledError):
+            if isinstance(sys.exc_info()[1], asyncio.CancelledError):
+                raise
+            return None
+        finally:
             if proc is not None and proc.returncode is None:
                 try:
                     proc.kill()
                     await proc.wait()
                 except Exception:
                     pass
-            if isinstance(sys.exc_info()[1], asyncio.CancelledError):
-                raise
-            return None
-        finally:
+            if self._selector_proc is proc:
+                self._selector_proc = None
             self._selecting = False
 
     async def select_and_save_region(self, name: str = "游戏聊天框") -> dict[str, Any]:
@@ -513,8 +531,7 @@ class ScreenOcrService:
             height=rect["height"],
         )
         await asyncio.to_thread(self.cfg_mgr.add_ocr_region, region)
-        self._prev_gray = None
-        self.clear_dedup_cache()
+        self.reset_region_state()
         await asyncio.sleep(0.14)
         rgb_arr, _ = await asyncio.to_thread(self.grab_region_arrays, region.model_dump())
         preview = await asyncio.to_thread(self.encode_preview, rgb_arr)
@@ -571,19 +588,24 @@ class ScreenOcrService:
         deduplicate: bool,
         pre_captured: tuple[np.ndarray, np.ndarray] | None = None,
         allow_jitter_recheck: bool = False,
+        region_gen: int | None = None,
     ) -> tuple[list[str], np.ndarray, int]:
+        gen = self._region_gen if region_gen is None else region_gen
         if pre_captured is not None:
             rgb_arr, gray = pre_captured
         else:
             rgb_arr, gray = await asyncio.to_thread(self.grab_region_arrays, rect)
-        self._prev_gray = gray
+        if mode == "chat" and self._region_gen == gen:
+            self._prev_gray = gray
 
         merge_wraps = mode == "chat"
         raw_lines, ocr_ms = await asyncio.to_thread(
             self.local_ocr.extract_lines, rgb_arr, 0.35, merge_wraps
         )
+        if mode == "chat" and self._region_gen != gen:
+            return [], rgb_arr, ocr_ms
         if not raw_lines:
-            if deduplicate:
+            if deduplicate and mode == "chat":
                 self._update_screen_snapshot([])
             return [], rgb_arr, ocr_ms
 
@@ -599,18 +621,22 @@ class ScreenOcrService:
             and any(self._has_suspected_jitter(ln) for ln in fresh_lines)
         ):
             await asyncio.sleep(0.22)
+            if self._region_gen != gen:
+                return [], rgb_arr, ocr_ms
             rgb2, gray2 = await asyncio.to_thread(self.grab_region_arrays, rect)
             lines2, ocr_ms2 = await asyncio.to_thread(
                 self.local_ocr.extract_lines, rgb2, 0.35, merge_wraps
             )
-            self._prev_gray = gray2
+            if mode == "chat" and self._region_gen == gen:
+                self._prev_gray = gray2
             ocr_ms += ocr_ms2
             if lines2:
                 raw_lines = lines2
                 rgb_arr = rgb2
                 fresh_lines = self._filter_fresh_local_lines(raw_lines)
 
-        self._update_screen_snapshot(raw_lines)
+        if mode == "chat" and self._region_gen == gen:
+            self._update_screen_snapshot(raw_lines)
         return fresh_lines, rgb_arr, ocr_ms
 
     async def _translate_and_broadcast_lines(
@@ -622,51 +648,49 @@ class ScreenOcrService:
         label: str,
         ocr_ms: int,
         remember_for_dedup: bool,
-        inflight_pairs: list[tuple[str, str]] | None = None,
+        region_gen: int | None = None,
     ) -> dict[str, Any]:
-        try:
-            try:
-                async with self._llm_sem:
-                    res = await self.llm.translate_chat_lines(target_lines)
-            except Exception:
-                if remember_for_dedup:
-                    self._translation_outcome(target_lines, success=False)
-                raise
-            if remember_for_dedup:
-                self._translation_outcome(target_lines, success=True)
-            entries = res["entries"]
-            total_ms = ocr_ms + res["latency_ms"]
-            model_label = res["model"]
+        gen = self._region_gen if region_gen is None else region_gen
+        def stale() -> bool:
+            # 即时截图不属于聊天框，切换聊天选区不应丢弃截图结果。
+            return mode == 'chat' and self._region_gen != gen
 
-            # Only persist into dedup TTL history once cloud translation actually succeeded
-            if entries and remember_for_dedup:
+        skipped = {'skipped': True, 'reason': 'region_changed'}
+        try:
+            async with self._llm_sem:
+                if stale():
+                    return skipped
+                res = await self.llm.translate_chat_lines(target_lines)
+            if stale():
+                return skipped
+            entries = res['entries']
+            preview = await asyncio.to_thread(self.encode_preview, rgb_arr) if entries else None
+        except Exception:
+            if stale():
+                return skipped
+            if remember_for_dedup:
+                self._translation_outcome(target_lines, success=False)
+            raise
+
+        # 翻译与预览均可能跨区；最后一次等待结束后才提交去重和历史。
+        if stale():
+            return skipped
+        total_ms = ocr_ms + res['latency_ms']
+        if remember_for_dedup:
+            self._translation_outcome(target_lines, success=True)
+            if entries:
                 self._remember_raw_lines(target_lines)
                 self._remember_entries(entries)
-
-            if not entries:
-                return {"empty": True, "latency_ms": total_ms}
-
-            preview = await asyncio.to_thread(self.encode_preview, rgb_arr)
-            item = {
-                "id": uuid.uuid4().hex[:10],
-                "ts": datetime.now().strftime("%H:%M:%S"),
-                "mode": mode,
-                "label": label,
-                "entries": entries,
-                "latency_ms": total_ms,
-                "model": model_label,
-                "preview": preview,
-            }
-            self.hub.record_history("ocr", item)
-            await self.hub.broadcast("ocr_result", item)
-            return item
-        finally:
-            if inflight_pairs:
-                for pair in inflight_pairs:
-                    try:
-                        self._in_flight_lines.remove(pair)
-                    except ValueError:
-                        pass
+        if not entries:
+            return {'empty': True, 'latency_ms': total_ms}
+        item = {
+            'id': uuid.uuid4().hex[:10], 'ts': datetime.now().strftime('%H:%M:%S'),
+            'mode': mode, 'label': label, 'entries': entries, 'latency_ms': total_ms,
+            'model': res['model'], 'preview': preview,
+        }
+        self.hub.record_history('ocr', item)
+        await self.hub.broadcast('ocr_result', item)
+        return item
 
     async def translate_region(
         self,
@@ -678,21 +702,28 @@ class ScreenOcrService:
         wait_if_busy: bool = False,
         pre_captured: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> dict[str, Any]:
-        if self._scan_lock.locked():
-            if not wait_if_busy:
-                return {"skipped": True, "reason": "busy"}
-            try:
-                await asyncio.wait_for(self._scan_lock.acquire(), timeout=3.0)
-            except asyncio.TimeoutError:
+        # 世代属于入队时的截图/选区，不能在等锁之后重新领取。
+        gen = self._region_gen
+        def stale() -> bool:
+            return mode == 'chat' and gen != self._region_gen
+
+        acquire_timeout = 0.001 if not wait_if_busy else 3.0
+        try:
+            await asyncio.wait_for(self._scan_lock.acquire(), timeout=acquire_timeout)
+        except asyncio.TimeoutError:
+            if stale():
+                return {'skipped': True, 'reason': 'region_changed'}
+            if wait_if_busy:
                 await self.hub.broadcast(
                     "toast", {"level": "info", "message": "上一次画面识别进行中，请稍候再试"}
                 )
-                return {"skipped": True, "reason": "busy"}
-        else:
-            await self._scan_lock.acquire()
+            return {"skipped": True, "reason": "busy"}
 
+        self._active_scans += 1
         # 取得锁后立即保护所有可取消的等待，首次状态广播也不例外。
         try:
+            if stale():
+                return {'skipped': True, 'reason': 'region_changed'}
             await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": True})
             use_local_ocr = self.cfg_mgr.config.screen_ocr.ocr_engine == "local_ocr"
             if use_local_ocr:
@@ -702,7 +733,10 @@ class ScreenOcrService:
                     deduplicate=deduplicate,
                     pre_captured=pre_captured,
                     allow_jitter_recheck=False,
+                    region_gen=gen,
                 )
+                if stale():
+                    return {'skipped': True, 'reason': 'region_changed'}
                 if not target_lines:
                     return {"empty": True, "latency_ms": ocr_ms, "saved_api_call": True}
                 return await self._translate_and_broadcast_lines(
@@ -712,6 +746,7 @@ class ScreenOcrService:
                     label=label,
                     ocr_ms=ocr_ms,
                     remember_for_dedup=(deduplicate or remember_for_dedup),
+                    region_gen=gen,
                 )
 
             if pre_captured is not None:
@@ -720,13 +755,19 @@ class ScreenOcrService:
                 rgb_arr, gray = await asyncio.to_thread(self.grab_region_arrays, rect)
 
             jpeg_bytes = await asyncio.to_thread(self.encode_jpeg, rgb_arr)
+            if stale():
+                return {'skipped': True, 'reason': 'region_changed'}
             seen_hint = self._recent_raw_english() if deduplicate else None
             res = await self.llm.translate_screenshot(jpeg_bytes, mode=mode, seen_texts=seen_hint)
+            # 云端迟到的结果不能更新新选区基线、去重缓存或历史。
+            if stale():
+                return {'skipped': True, 'reason': 'region_changed'}
             entries = res["entries"]
             total_ms = res["latency_ms"]
             model_label = res["model"]
-            # 仅成功响应推进画面基线；失败时保留旧帧，让监控退避后重试。
-            self._prev_gray = gray
+            # 仅聊天框成功响应且未切区时推进画面基线；snip 或失败时不覆盖监控基线。
+            if mode == "chat" and self._region_gen == gen:
+                self._prev_gray = gray
 
             if deduplicate:
                 fresh: list[dict[str, str]] = []
@@ -752,6 +793,8 @@ class ScreenOcrService:
                 return {"empty": True, "latency_ms": total_ms}
 
             preview = await asyncio.to_thread(self.encode_preview, rgb_arr)
+            if stale():
+                return {'skipped': True, 'reason': 'region_changed'}
             item = {
                 "id": uuid.uuid4().hex[:10],
                 "ts": datetime.now().strftime("%H:%M:%S"),
@@ -766,12 +809,16 @@ class ScreenOcrService:
             await self.hub.broadcast("ocr_result", item)
             return item
         except Exception as exc:
+            if stale():
+                return {'skipped': True, 'reason': 'region_changed'}
             await self.hub.broadcast("toast", {"level": "error", "message": f"画面翻译失败: {exc}"})
             raise
         finally:
             self._scan_lock.release()
-            # 结束广播被取消或失败时，后续扫描仍能取得锁。
-            await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": False})
+            self._active_scans = max(0, self._active_scans - 1)
+            if self._active_scans == 0:
+                # 结束广播被取消或失败时，后续扫描仍能取得锁。
+                await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": False})
 
     def _spawn_bg_translation(
         self,
@@ -780,14 +827,20 @@ class ScreenOcrService:
         *,
         label: str,
         ocr_ms: int,
+        region_gen: int | None = None,
     ) -> None:
+        gen = self._region_gen if region_gen is None else region_gen
         inflight_pairs = [extract_speaker_and_body(ln) for ln in target_lines]
         inflight_pairs = [(sp, bd) for sp, bd in inflight_pairs if bd]
-        self._in_flight_lines.extend(inflight_pairs)
+        if gen != self._region_gen:
+            return
 
         async def _runner() -> None:
-            await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": True})
+            if gen != self._region_gen:
+                return
+            self._active_scans += 1
             try:
+                await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": True})
                 await self._translate_and_broadcast_lines(
                     target_lines,
                     rgb_arr,
@@ -795,18 +848,28 @@ class ScreenOcrService:
                     label=label,
                     ocr_ms=ocr_ms,
                     remember_for_dedup=True,
-                    inflight_pairs=inflight_pairs,
+                    region_gen=gen,
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                await self.hub.broadcast("toast", {"level": "error", "message": f"画面翻译失败: {exc}"})
+                if gen == self._region_gen:
+                    await self.hub.broadcast("toast", {"level": "error", "message": f"画面翻译失败: {exc}"})
             finally:
-                await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": False})
+                self._active_scans = max(0, self._active_scans - 1)
+                if self._active_scans == 0:
+                    await self.hub.broadcast("ocr_status", {"monitoring": self._monitoring, "scanning": False})
 
         task = asyncio.create_task(_runner())
+        self._in_flight_lines[task] = inflight_pairs
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+
+        def release(done: asyncio.Task[Any]) -> None:
+            # 即使任务首次调度前已取消，也只清理它自己的登记。
+            self._in_flight_lines.pop(done, None)
+            self._bg_tasks.discard(done)
+
+        task.add_done_callback(release)
 
     async def start_monitor(self) -> dict[str, Any]:
         region = self.get_active_region()
@@ -838,8 +901,22 @@ class ScreenOcrService:
             await asyncio.gather(*bg, return_exceptions=True)
         self._bg_tasks.clear()
         self.clear_dedup_cache()
+        self._active_scans = 0
         await self.hub.broadcast("ocr_status", {"monitoring": False, "scanning": False})
         return {"monitoring": False}
+
+    async def close(self) -> None:
+        """Stop monitor, kill any lingering screen selector overlay, and free thread mss handles."""
+        await self.stop_monitor()
+        proc = self._selector_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        self._selector_proc = None
+        _close_thread_mss()
 
     async def _monitor_loop(self) -> None:
         first_run = True
@@ -858,8 +935,14 @@ class ScreenOcrService:
             try:
                 use_local_ocr = cfg.ocr_engine == "local_ocr"
                 if use_local_ocr:
+                    if self._scan_lock.locked():
+                        await asyncio.sleep(0.25)
+                        continue
+                    gen = self._region_gen
                     rect = region.model_dump()
                     rgb_arr, curr_gray = await asyncio.to_thread(self.grab_region_arrays, rect)
+                    if gen != self._region_gen:
+                        continue
                     score = (
                         100.0
                         if first_run or self._prev_gray is None
@@ -870,25 +953,30 @@ class ScreenOcrService:
                     retry_due = any(due <= time.monotonic() for _, _, due, _ in self._retry)
                     should_scan = first_run or score >= effective_diff or idle_polls >= 2 or retry_due
                     if should_scan:
-                        first_run = False
-                        idle_polls = 0
-                        target_lines, stable_rgb, ocr_ms = await self._local_ocr_and_filter(
-                            rect,
-                            mode="chat",
-                            deduplicate=True,
-                            pre_captured=(rgb_arr, curr_gray),
-                            allow_jitter_recheck=True,
-                        )
-                        if target_lines:
-                            empty_streak = 0
-                            self._spawn_bg_translation(
-                                target_lines,
-                                stable_rgb,
-                                label=region.name,
-                                ocr_ms=ocr_ms,
+                        async with self._scan_lock:
+                            if gen != self._region_gen:
+                                continue
+                            first_run = False
+                            idle_polls = 0
+                            target_lines, stable_rgb, ocr_ms = await self._local_ocr_and_filter(
+                                rect,
+                                mode="chat",
+                                deduplicate=True,
+                                pre_captured=(rgb_arr, curr_gray),
+                                allow_jitter_recheck=True,
+                                region_gen=gen,
                             )
-                        else:
-                            empty_streak = min(empty_streak + 1, 4)
+                            if target_lines and gen == self._region_gen:
+                                empty_streak = 0
+                                self._spawn_bg_translation(
+                                    target_lines,
+                                    stable_rgb,
+                                    label=region.name,
+                                    ocr_ms=ocr_ms,
+                                    region_gen=gen,
+                                )
+                            else:
+                                empty_streak = min(empty_streak + 1, 4)
                     else:
                         idle_polls += 1
                 else:
@@ -902,7 +990,10 @@ class ScreenOcrService:
                         )
                         empty_streak = 0 if not res.get("empty") else 1
                     else:
+                        gen = self._region_gen
                         rgb_arr, curr_gray = await asyncio.to_thread(self.grab_region_arrays, region.model_dump())
+                        if gen != self._region_gen:
+                            continue
                         score = (
                             100.0
                             if self._prev_gray is None

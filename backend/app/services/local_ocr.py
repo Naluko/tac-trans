@@ -85,31 +85,41 @@ class LocalOcrEngine:
 
     def __init__(self, logger: AppLogger | None = None) -> None:
         self._engine: Any = None
+        self.using_eslav = False
         self._lock = threading.Lock()
         self._logger = logger
 
-    def _ensure_loaded(self) -> Any:
-        if self._engine is None:
-            with self._lock:
-                if self._engine is None:
-                    from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+    def _ensure_loaded(self, *, strict_eslav: bool = False) -> Any:
+        with self._lock:
+            if self._engine is not None:
+                # 运行时可能已降级；不能用默认引擎的缓存通过发布校验。
+                if strict_eslav and not self.using_eslav:
+                    raise RuntimeError("当前缓存的 OCR 引擎未加载 ESLAV 英俄双语模型")
+                return self._engine
 
-                    try:
-                        self._engine = RapidOCR(
-                            params={
-                                "Rec.ocr_version": OCRVersion.PPOCRV5,
-                                "Rec.lang_type": LangRec.ESLAV,
-                                "Rec.model_type": ModelType.MOBILE,
-                            }
-                        )
-                    except Exception as exc:
-                        if self._logger is not None:
-                            self._logger.warn(
-                                "OCR画面",
-                                f"ESLAV 英俄双语模型加载失败，已降级为默认 RapidOCR（俄语识别可能不可用）: {exc}",
-                            )
-                        self._engine = RapidOCR()
-        return self._engine
+            from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+
+            try:
+                engine = RapidOCR(params={
+                    "Rec.ocr_version": OCRVersion.PPOCRV5,
+                    "Rec.lang_type": LangRec.ESLAV,
+                    "Rec.model_type": ModelType.MOBILE,
+                })
+                # RapidOCR 3.10 延迟加载权重；只构造引擎不能证明识别模型可用。
+                engine._load_rec_model()
+            except Exception as exc:
+                if strict_eslav:
+                    raise
+                if self._logger is not None:
+                    self._logger.warn(
+                        "OCR画面",
+                        f"ESLAV 英俄双语模型加载失败，已降级为默认 RapidOCR（俄语识别可能不可用）: {exc}",
+                    )
+                engine = RapidOCR()
+            else:
+                self.using_eslav = True
+            self._engine = engine
+            return engine
 
     def extract_lines(
         self,

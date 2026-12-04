@@ -28,6 +28,8 @@ if sys.platform == "win32":
     _USER32.SetWindowPos.restype = ctypes.c_bool
     _USER32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
     _USER32.GetCursorPos.restype = ctypes.c_bool
+    _USER32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _USER32.GetAsyncKeyState.restype = ctypes.c_short
 else:
     _USER32 = None
 
@@ -35,6 +37,12 @@ else:
 def _enable_dpi_awareness() -> None:
     if sys.platform != "win32":
         return
+    if _USER32 is not None and hasattr(_USER32, "SetProcessDpiAwarenessContext"):
+        try:
+            if _USER32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+        except Exception:
+            pass
     try:
         # Per-Monitor DPI Aware v2 so Win32 & mss share exact 1:1 physical coordinates
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -194,18 +202,45 @@ def run_selector() -> dict[str, int] | None:
                 "width": int(width),
                 "height": int(height),
             }
-        root.quit()
-        root.destroy()
+        on_cancel()
+
+    closed = {"done": False}
 
     def on_cancel(_event: tk.Event | None = None) -> None:
-        root.quit()
-        root.destroy()
+        if closed["done"]:
+            return
+        closed["done"] = True
+        try:
+            root.quit()
+        except tk.TclError:
+            pass
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+    def _poll_escape() -> None:
+        if closed["done"]:
+            return
+        if sys.platform == "win32" and _USER32 is not None:
+            try:
+                if _USER32.GetAsyncKeyState(0x1B) & 0x8000:
+                    on_cancel()
+                    return
+            except Exception:
+                pass
+        try:
+            root.after(60, _poll_escape)
+        except tk.TclError:
+            pass
 
     canvas.bind("<ButtonPress-1>", on_press)
     canvas.bind("<B1-Motion>", on_drag)
     canvas.bind("<ButtonRelease-1>", on_release)
     canvas.bind("<ButtonPress-3>", on_cancel)
     root.bind("<Escape>", on_cancel)
+    if sys.platform == "win32":
+        root.after(60, _poll_escape)
 
     root.mainloop()
     return result

@@ -6,6 +6,7 @@ import httpx
 
 _shared_client: httpx.AsyncClient | None = None
 _shared_loop: asyncio.AbstractEventLoop | None = None
+_stale_clients: list[httpx.AsyncClient] = []
 
 
 def get_http_client() -> httpx.AsyncClient:
@@ -18,10 +19,25 @@ def get_http_client() -> httpx.AsyncClient:
 
     loop_changed = (
         current_loop is not None
-        and _shared_loop is not None
-        and (_shared_loop is not current_loop or _shared_loop.is_closed())
+        and (
+            _shared_loop is None
+            or _shared_loop is not current_loop
+            or _shared_loop.is_closed()
+        )
     )
     if _shared_client is None or _shared_client.is_closed or loop_changed:
+        old_client = _shared_client
+        old_loop = _shared_loop
+        if old_client is not None and not old_client.is_closed:
+            if old_loop is not None and old_loop is current_loop and not old_loop.is_closed():
+                old_loop.create_task(old_client.aclose())
+            elif old_loop is not None and old_loop.is_running() and not old_loop.is_closed():
+                try:
+                    asyncio.run_coroutine_threadsafe(old_client.aclose(), old_loop)
+                except RuntimeError:
+                    _stale_clients.append(old_client)
+            else:
+                _stale_clients.append(old_client)
         _shared_client = httpx.AsyncClient(
             limits=httpx.Limits(
                 max_keepalive_connections=10,
@@ -37,7 +53,18 @@ def get_http_client() -> httpx.AsyncClient:
 async def close_http_client() -> None:
     """Close and reset the shared httpx.AsyncClient on application shutdown."""
     global _shared_client, _shared_loop
-    if _shared_client is not None and not _shared_client.is_closed:
-        await _shared_client.aclose()
+    client = _shared_client
     _shared_client = None
     _shared_loop = None
+    if client is not None and not client.is_closed:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+    while _stale_clients:
+        stale = _stale_clients.pop()
+        if not stale.is_closed:
+            try:
+                await stale.aclose()
+            except Exception:
+                pass

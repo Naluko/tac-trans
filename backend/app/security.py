@@ -22,18 +22,36 @@ def set_desktop_private_auth(enabled: bool) -> None:
 def is_desktop_private_auth() -> bool:
     return _DESKTOP_PRIVATE_AUTH
 
-_BEARER_SECRET_RE = re.compile(r"(Bearer\s+)[^\s\"'`,;]+", re.IGNORECASE)
+# 无引号时空白、逗号甚至换行都可能属于坏凭证，不能据此恢复明文输出。
+_BEARER_SECRET_RE = re.compile(r"(\bBearer\s+).*", re.IGNORECASE | re.DOTALL)
 _SK_SECRET_RE = re.compile(r"\b(sk-[A-Za-z0-9_\-]{8,})\b")
 _GEMINI_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b")
-_API_KEY_KV_RE = re.compile(r"(api[_-]?key\s*[=:]\s*[\"']?)([^\s\"'`,;&]+)", re.IGNORECASE)
-_X_API_HEADER_RE = re.compile(r"(x-api-(?:access-)?key\s*[:=]\s*[\"']?)([^\s\"'`,;&]+)", re.IGNORECASE)
+_API_KEY_KV_RE = re.compile(r"((?:api[_-]?key|access[_-]?key)[\"']?\s*[=:]\s*[\"']?)([^\s\"'`,;&}]+)", re.IGNORECASE)
+_X_API_HEADER_RE = re.compile(r"(x-api-(?:access-)?key[\"']?\s*[:=]\s*[\"']?)([^\s\"'`,;&}]+)", re.IGNORECASE)
+
+
+# HTTP 库使用 repr 输出坏头值；转义引号不结束字面量，截断时遮盖到末尾。
+_ILLEGAL_HEADER_RE = re.compile(
+    r"Illegal header value\s+b?(?:'(?:\\.|[^'\\])*(?:'|\\?\Z)|\"(?:\\.|[^\"\\])*(?:\"|\\?\Z))",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def validate_header_secret(secret: str) -> str:
+    """校验请求头密钥；空值由调用方按草稿或必填语义处理。"""
+    # 只裁掉普通首尾空格，不允许 strip 吞掉换行；拒绝不可编码为 ASCII 的头值。
+    clean = secret.strip(" ")
+    if any(not (33 <= ord(char) <= 126) or char == "," for char in clean):
+        raise ValueError("API Key 含非法请求头字符")
+    return clean
 
 
 def redact_secrets(text: str) -> str:
     """Mask potential API keys or Bearer tokens before logging or returning error strings."""
     if not text:
         return ""
-    masked = _BEARER_SECRET_RE.sub(r"\1****", text)
+    masked = _ILLEGAL_HEADER_RE.sub("Illegal header value <redacted>", text)
+    masked = _BEARER_SECRET_RE.sub(r"\1****", masked)
     masked = _SK_SECRET_RE.sub("sk-****", masked)
     masked = _GEMINI_KEY_RE.sub("AIza****", masked)
     masked = _X_API_HEADER_RE.sub(r"\1****", masked)
@@ -85,7 +103,7 @@ def get_session_token() -> str:
 def is_valid_session_token(candidate: str | None) -> bool:
     if not candidate:
         return False
-    return hmac.compare_digest(candidate, SESSION_TOKEN)
+    return hmac.compare_digest(candidate.encode("utf-8"), SESSION_TOKEN.encode("utf-8"))
 
 
 def mask_secret(plain: str) -> str:

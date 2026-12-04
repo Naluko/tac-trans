@@ -24,7 +24,8 @@ class AppLogger:
     def __init__(self, hub: WsHub, maxlen: int = 400, log_dir: Path = LOG_DIR) -> None:
         self.hub = hub
         self.log_dir = log_dir
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._closed = False
         self._entries: deque[dict[str, Any]] = deque(maxlen=maxlen)
         self._file_logger = self._init_file_logger(log_dir)
 
@@ -52,14 +53,30 @@ class AppLogger:
             return None
 
     def close(self) -> None:
-        if self._file_logger is not None:
-            for handler in list(self._file_logger.handlers):
-                try:
-                    handler.flush()
-                    handler.close()
-                except Exception:
-                    pass
-                self._file_logger.removeHandler(handler)
+        with self._lock:
+            self._closed = True
+            if self._file_logger is not None:
+                for handler in list(self._file_logger.handlers):
+                    try:
+                        handler.close()
+                    except Exception:
+                        pass
+                    finally:
+                        self._file_logger.removeHandler(handler)
+                self._file_logger = None
+
+    def reopen(self) -> None:
+        # 仅在新的应用生命周期开始时允许重新打开文件。
+        with self._lock:
+            self._closed = False
+
+    def _ensure_file_logger(self) -> logging.Logger | None:
+        with self._lock:
+            if self._closed:
+                return None
+            if self._file_logger is None:
+                self._file_logger = self._init_file_logger(self.log_dir)
+            return self._file_logger
 
     def log(
         self,
@@ -80,15 +97,19 @@ class AppLogger:
         }
         with self._lock:
             self._entries.append(entry)
-        if self._file_logger is not None:
-            try:
-                line = f"[{level.upper()}] [{module}] {safe_msg}"
-                if safe_detail:
-                    line = f"{line} :: {safe_detail}"
-                self._file_logger.info(line)
-            except Exception:
-                pass
-        self.hub.emit_sync("log_entry", entry)
+            file_logger = self._ensure_file_logger()
+            if file_logger is not None:
+                try:
+                    line = f"[{level.upper()}] [{module}] {safe_msg}"
+                    if safe_detail:
+                        line = f"{line} :: {safe_detail}"
+                    file_logger.info(line)
+                except Exception:
+                    pass
+        try:
+            self.hub.emit_sync("log_entry", entry)
+        except Exception:
+            pass
         return entry
 
     def info(self, module: str, message: str, detail: str = "") -> dict[str, Any]:

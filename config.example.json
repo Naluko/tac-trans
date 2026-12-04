@@ -15,57 +15,39 @@
     "providers": {
       "deepseek": {
         "base_url": "https://api.deepseek.com/v1",
-        "api_key": "",
-        "app_id": "",
-        "auth_mode": "api_key"
+        "api_key": ""
       },
       "siliconflow": {
         "base_url": "https://api.siliconflow.cn/v1",
-        "api_key": "",
-        "app_id": "",
-        "auth_mode": "api_key"
+        "api_key": ""
       },
       "dashscope": {
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "api_key": "",
-        "app_id": "",
-        "auth_mode": "api_key"
+        "api_key": ""
       },
       "volcengine": {
         "base_url": "https://ark.cn-beijing.volces.com/api/v3",
-        "api_key": "",
-        "app_id": "",
-        "auth_mode": "api_key"
+        "api_key": ""
       },
       "doubao_speech": {
         "base_url": "https://openspeech.bytedance.com",
-        "api_key": "",
-        "app_id": "",
-        "auth_mode": "api_key"
+        "api_key": ""
       },
       "minimax": {
         "base_url": "https://api.minimaxi.com/v1",
-        "api_key": "",
-        "app_id": "",
-        "auth_mode": "api_key"
+        "api_key": ""
       },
       "zhipu": {
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
-        "api_key": "",
-        "app_id": "",
-        "auth_mode": "api_key"
+        "api_key": ""
       },
       "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "api_key": "",
-        "app_id": "",
-        "auth_mode": "api_key"
+        "api_key": ""
       },
       "custom": {
         "base_url": "https://api.openai.com/v1",
-        "api_key": "",
-        "app_id": "",
-        "auth_mode": "api_key"
+        "api_key": ""
       }
     },
     "vlm_override": {
@@ -119,9 +101,6 @@
     "enable_local_monitor": true,
     "tts_engine": "deepseek_tts",
     "deepseek_tts_voice": "tide",
-    "doubao_tts_auth_mode": "api_key",
-    "doubao_tts_app_id": "",
-    "doubao_tts_access_key": "",
     "doubao_tts_resource_id": "seed-tts-2.0",
     "doubao_tts_voice": "en_male_tim_uranus_bigtts",
     "doubao_tts_voice_ru": "zh_male_m191_uranus_bigtts",
@@ -130,6 +109,20 @@
     "doubao_tts_speech_rate": 0,
     "doubao_tts_loudness_rate": 0,
     "doubao_tts_pitch": 0,
+    "fish_tts_base_url": "https://api.fish.audio",
+    "fish_tts_api_key": "",
+    "fish_tts_model": "s3-pro-free",
+    "fish_tts_reference_id": "",
+    "fish_tts_reference_id_ru": "",
+    "fish_tts_emotion": "",
+    "fish_tts_speed": 1.0,
+    "fish_tts_volume": 0,
+    "fish_tts_temperature": 0.7,
+    "fish_tts_top_p": 0.7,
+    "fish_tts_latency": "balanced",
+    "fish_tts_chunk_length": 200,
+    "fish_tts_normalize": true,
+    "fish_tts_mp3_bitrate": 128,
     "tts_voice": "en-US-AndrewNeural",
     "tts_voice_ru": "ru-RU-DmitryNeural",
     "tts_rate": "+15%",

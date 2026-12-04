@@ -15,10 +15,18 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.config import PROVIDER_PRESETS, ConfigManager, infer_stt_mode, is_deepseek_base_url, validate_api_base_url
+from app.config import (
+    PROVIDER_PRESETS,
+    ConfigManager,
+    infer_override_stt_mode,
+    infer_stt_mode,
+    is_deepseek_base_url,
+    validate_api_base_url,
+)
+from app.providers.doubao_auth import doubao_auth_headers
 from app.providers.http_client import get_http_client
 from app.providers.llm import LlmClient
-from app.security import redact_secrets
+from app.security import redact_secrets, validate_header_secret
 
 _RETRYABLE_STATUS = {429, 502, 503, 504}
 _DOUBAO_ASR_NOSTREAM_PATH = "/api/v3/sauc/bigmodel_nostream"
@@ -62,9 +70,9 @@ def _format_doubao_asr_error(code: str | int, message: str, model_label: str, ht
     code_str = str(code or http_status or "")
     low = f"{code_str} {detail}".lower()
     hint = ""
-    if _is_not_granted_signal(code_str, detail, http_status=http_status):
+    if http_status != 401 and _is_not_granted_signal(code_str, detail, http_status=http_status):
         hint = (
-            f"（当前凭证未开通或资源 ID 不匹配「{model_label}」：请检查「语音识别模型 / 资源 ID」是否与火山「豆包语音」控制台已开通的流式识别服务一致—"
+            f"（当前凭证未开通或资源 ID 不匹配「{model_label}」：请核对新版 X-Api-Key，并检查「语音识别模型 / 资源 ID」是否与火山「豆包语音」控制台已开通的流式识别服务一致—"
             "如 2.0 小时版 volc.seedasr.sauc.duration / 并发版 volc.seedasr.sauc.concurrent 或 1.0 volc.bigasr.sauc.duration）"
         )
     elif (
@@ -74,8 +82,7 @@ def _format_doubao_asr_error(code: str | int, message: str, model_label: str, ht
         or "load grant" in low
     ):
         hint = (
-            "（鉴权失败：请确认填写的是火山「豆包语音」新版控制台 X-Api-Key 而非火山方舟 Key；"
-            "若使用旧版 AppID+Access Token 请切换鉴权模式）"
+            "（鉴权失败：请确认填写的是火山「豆包语音」新版控制台 X-Api-Key 而非火山方舟 Key）"
         )
     return f"豆包语音识别失败 ({code_str}): {detail}{hint}"
 
@@ -308,24 +315,17 @@ class SttClient:
         language: str | None = None,
         *,
         base_url: str,
-        app_id: str,
         token: str,
-        auth_mode: str,
     ) -> tuple[str, int, str]:
         t0 = time.perf_counter()
         res_id = (resource_id or _DOUBAO_FLASH_MODEL).strip()
-        aid = app_id.strip()
         headers: dict[str, str] = {
             "Content-Type": "application/json",
             "X-Api-Resource-Id": res_id,
             "X-Api-Request-Id": str(uuid.uuid4()),
             "X-Api-Sequence": "-1",
         }
-        if auth_mode == "legacy_app" and aid:
-            headers["X-Api-App-Key"] = aid
-            headers["X-Api-Access-Key"] = token
-        else:
-            headers["X-Api-Key"] = token
+        headers.update(doubao_auth_headers(token))
 
         audio_obj: dict[str, Any] = {
             "data": base64.b64encode(wav_bytes).decode("ascii"),
@@ -335,7 +335,7 @@ class SttClient:
             audio_obj["language"] = "zh-CN"
 
         payload = {
-            "user": {"uid": aid or "tactrans"},
+            "user": {"uid": "tactrans"},
             "audio": audio_obj,
             "request": {
                 "model_name": "bigmodel",
@@ -348,7 +348,7 @@ class SttClient:
         try:
             resp = await client.post(url, headers=headers, json=payload, timeout=25.0)
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"豆包语音识别网络请求失败: {exc}") from exc
+            raise RuntimeError(f"豆包语音识别网络请求失败: {redact_secrets(str(exc))}") from exc
 
         status_code = str(resp.headers.get("X-Api-Status-Code") or "").strip()
         status_msg = str(resp.headers.get("X-Api-Message") or "").strip()
@@ -366,7 +366,11 @@ class SttClient:
             body = resp.json()
         except ValueError as exc:
             raise RuntimeError(f"豆包语音识别返回非 JSON 响应: {redact_secrets(resp.text[:200])}") from exc
-        text = str((body.get("result") or {}).get("text") or body.get("text") or "").strip()
+        if not isinstance(body, dict):
+            raise RuntimeError("豆包语音识别返回格式异常")
+        res_obj = body.get("result")
+        raw_text = (res_obj.get("text") if isinstance(res_obj, dict) else _extract_sauc_text(res_obj)) or body.get("text") or ""
+        text = str(raw_text).strip()
         return text, int((time.perf_counter() - t0) * 1000), res_id
 
     async def _transcribe_doubao_sauc_nostream(
@@ -376,24 +380,16 @@ class SttClient:
         language: str | None = None,
         *,
         base_url: str,
-        app_id: str,
         token: str,
-        auth_mode: str,
     ) -> tuple[str, int, str]:
         t0 = time.perf_counter()
         res_id = (resource_id or _DOUBAO_SAUC_DEFAULT).strip() or _DOUBAO_SAUC_DEFAULT
-        aid = app_id.strip()
         ws_url = _http_to_ws_url(base_url, _DOUBAO_ASR_NOSTREAM_PATH)
 
-        headers: dict[str, str] = {
+        base_headers: dict[str, str] = {
             "X-Api-Resource-Id": res_id,
-            "X-Api-Request-Id": str(uuid.uuid4()),
         }
-        if auth_mode == "legacy_app" and aid:
-            headers["X-Api-App-Key"] = aid
-            headers["X-Api-Access-Key"] = token
-        else:
-            headers["X-Api-Key"] = token
+        base_headers.update(doubao_auth_headers(token))
 
         channels, samp_width, sr = _inspect_wav_meta(wav_bytes)
         segment_size = max(3200, channels * samp_width * sr * 200 // 1000)
@@ -420,7 +416,7 @@ class SttClient:
             request_cfg["enable_auto_lang"] = True
 
         payload = {
-            "user": {"uid": aid or "tactrans"},
+            "user": {"uid": "tactrans"},
             "audio": audio_cfg,
             "request": request_cfg,
         }
@@ -436,19 +432,21 @@ class SttClient:
             return str(parsed.get("raw_text") or "")
 
         def _open_ws(attempt: int):
+            req_headers = {**base_headers, "X-Api-Request-Id": str(uuid.uuid4())}
             if attempt == 0:
                 # 首次保持 2 参调用，兼顾单测 monkeypatch 与国内域名默认直连策略。
-                return _ws_connect(ws_url, headers)
+                return _ws_connect(ws_url, req_headers)
             try:
                 # 首次直连失败后，尝试回退系统代理（兼容必须经代理出网的企业网络）。
                 fallback_proxy = True if _prefer_direct_ws(ws_url) else None
-                return _ws_connect(ws_url, headers, proxy=fallback_proxy, _explicit_proxy=True)
+                return _ws_connect(ws_url, req_headers, proxy=fallback_proxy, _explicit_proxy=True)
             except TypeError:
-                return _ws_connect(ws_url, headers)
+                return _ws_connect(ws_url, req_headers)
 
         final_text = ""
         for attempt in range(2):
             final_text = ""
+            received_final = False
             try:
                 async with asyncio.timeout(25.0):
                     async with _open_ws(attempt) as ws:
@@ -469,7 +467,8 @@ class SttClient:
                             extracted = _extract_sauc_text(first_parsed.get("payload_msg"))
                             if extracted:
                                 final_text = extracted
-                            if first_parsed["is_last_package"]:
+                            received_final = first_parsed["is_last_package"]
+                            if received_final:
                                 return final_text, int((time.perf_counter() - t0) * 1000), res_id
 
                         async def _sender() -> None:
@@ -483,14 +482,21 @@ class SttClient:
                                     await asyncio.sleep(0.01)
 
                         sender_task = asyncio.create_task(_sender())
+                        recv_task: asyncio.Task[Any] | None = None
                         try:
-                            while True:
-                                try:
-                                    raw_msg = await ws.recv()
-                                except Exception as recv_exc:
-                                    if type(recv_exc).__name__.startswith("ConnectionClosed"):
-                                        break
-                                    raise
+                            # 仅终帧代表识别完成，同时并行监控 sender_task 异常避免空等超时。
+                            while not received_final:
+                                recv_task = asyncio.create_task(ws.recv())
+                                watch = {recv_task} if sender_task.done() else {recv_task, sender_task}
+                                done, _ = await asyncio.wait(watch, return_when=asyncio.FIRST_COMPLETED)
+                                if sender_task in done:
+                                    sender_exc = sender_task.exception()
+                                    if sender_exc is not None:
+                                        raise sender_exc
+                                if recv_task not in done:
+                                    raw_msg = await recv_task
+                                else:
+                                    raw_msg = recv_task.result()
                                 if isinstance(raw_msg, bytes):
                                     parsed = _parse_sauc_response(raw_msg)
                                     if parsed["code"] == 20000003:
@@ -504,8 +510,7 @@ class SttClient:
                                     extracted = _extract_sauc_text(parsed.get("payload_msg"))
                                     if extracted:
                                         final_text = extracted
-                                    if parsed["is_last_package"]:
-                                        break
+                                    received_final = parsed["is_last_package"]
                                 elif isinstance(raw_msg, str):
                                     try:
                                         txt_obj = json.loads(raw_msg)
@@ -516,11 +521,12 @@ class SttClient:
                                         if t_val:
                                             final_text = t_val
                         finally:
-                            sender_task.cancel()
-                            try:
-                                await sender_task
-                            except (asyncio.CancelledError, Exception):
-                                pass
+                            # 外层取消/超时也须等收发任务退出；gather 同时取回已完成任务的异常。
+                            tasks = [sender_task] if recv_task is None else [sender_task, recv_task]
+                            for task in tasks:
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
                 break
             except _DoubaoAsrError:
                 raise
@@ -562,12 +568,12 @@ class SttClient:
         resource_id: str,
         language: str | None = None,
         *,
-        cred_override: tuple[str, str, str, str] | None = None,
+        cred_override: tuple[str, str] | None = None,
     ) -> tuple[str, int, str]:
-        base_url, app_id, access_key, auth_mode = (
+        base_url, access_key = (
             cred_override if cred_override is not None else self.cfg_mgr.resolve_doubao_speech()
         )
-        token = access_key.strip()
+        token = validate_header_secret(access_key)
         if not token:
             raise ValueError("尚未配置「火山豆包语音 (OpenSpeech)」API Key，请先在「设置 → API Key 管理」中填写。")
 
@@ -582,9 +588,7 @@ class SttClient:
                     req_model,
                     language=language,
                     base_url=base_url,
-                    app_id=app_id,
                     token=token,
-                    auth_mode=auth_mode,
                 )
             except _DoubaoAsrError as primary_err:
                 if not primary_err.is_not_granted:
@@ -597,9 +601,7 @@ class SttClient:
                             fallback_id,
                             language=language,
                             base_url=base_url,
-                            app_id=app_id,
                             token=token,
-                            auth_mode=auth_mode,
                         )
                     except _DoubaoAsrError as fb_err:
                         errs.append((fallback_id, fb_err))
@@ -618,9 +620,7 @@ class SttClient:
                 req_model,
                 language=language,
                 base_url=base_url,
-                app_id=app_id,
                 token=token,
-                auth_mode=auth_mode,
             )
         except _DoubaoAsrError as primary_err:
             if not (primary_err.is_not_granted and req_model == _DOUBAO_SAUC_DEFAULT):
@@ -631,15 +631,16 @@ class SttClient:
                     _DOUBAO_SAUC_CONCURRENT,
                     language=language,
                     base_url=base_url,
-                    app_id=app_id,
                     token=token,
-                    auth_mode=auth_mode,
                 )
             except _DoubaoAsrError as fallback_err:
+                # 服务故障保留原错误；只有两个资源均未授权才合并提示。
+                if not fallback_err.is_not_granted:
+                    raise
                 raise _DoubaoAsrError(
                     f"豆包流式识别 2.0 小时版 ({_DOUBAO_SAUC_DEFAULT}) 与并发版 ({_DOUBAO_SAUC_CONCURRENT}) 均未开通或资源 ID 不匹配：\n"
                     f"· {_DOUBAO_SAUC_DEFAULT}: {primary_err}\n· {_DOUBAO_SAUC_CONCURRENT}: {fallback_err}",
-                    is_not_granted=primary_err.is_not_granted or fallback_err.is_not_granted,
+                    is_not_granted=True,
                 ) from fallback_err
 
     async def _transcribe_http_asr(
@@ -653,10 +654,11 @@ class SttClient:
         language: str | None = None,
     ) -> tuple[str, int, str]:
         t0 = time.perf_counter()
-        if not api_key.strip():
+        api_key = validate_header_secret(api_key)
+        if not api_key:
             raise ValueError("尚未配置 API Key，请先在「设置」中填写。")
 
-        headers = {"Authorization": f"Bearer {api_key.strip()}"}
+        headers = {"Authorization": f"Bearer {api_key}"}
         use_deepseek_asr = stt_mode == "deepseek_asr" or is_deepseek_base_url(base_url)
         client = get_http_client()
 
@@ -695,8 +697,8 @@ class SttClient:
                 if attempt == 0:
                     await asyncio.sleep(0.2)
                     continue
-                raise RuntimeError(f"语音识别网络请求失败: {exc}") from exc
-        raise RuntimeError(f"语音识别请求失败: {last_err}")
+                raise RuntimeError(f"语音识别网络请求失败: {redact_secrets(str(exc))}") from exc
+        raise RuntimeError(f"语音识别请求失败: {redact_secrets(str(last_err))}")
 
     async def transcribe_only(
         self,
@@ -705,6 +707,10 @@ class SttClient:
     ) -> tuple[str, int, str]:
         base_url, api_key, model, stt_mode = self.cfg_mgr.resolve_stt()
         if stt_mode == "doubao_asr":
+            if self.cfg_mgr.config.api.stt_override.enabled:
+                return await self._transcribe_doubao_asr(
+                    wav_bytes, model, language=language, cred_override=(base_url, api_key)
+                )
             return await self._transcribe_doubao_asr(wav_bytes, model, language=language)
         return await self._transcribe_http_asr(
             wav_bytes,
@@ -722,16 +728,23 @@ class SttClient:
         use_model = (model or "").strip() or def_model
         eff_base = validate_api_base_url(base_url).rstrip("/") if base_url and base_url.strip() else def_url.rstrip("/")
         if (stt_mode or "").strip():
-            return use_model, stt_mode.strip()
+            eff_mode = stt_mode.strip()
+            if eff_mode == "doubao_asr" and not (model and model.strip()) and not use_model.startswith("volc."):
+                use_model = _DOUBAO_SAUC_DEFAULT
+            return use_model, eff_mode
         # 仅改密钥等凭证时，完整沿用正式请求解析的协议。
         if eff_base == def_url.rstrip("/") and use_model == def_model:
             return use_model, def_mode
         if eff_base != def_url.rstrip("/"):
-            fallback = "transcriptions" if def_mode == "deepseek_asr" else def_mode
-            return use_model, _infer_draft_stt_mode(use_model, base_url=eff_base, fallback_mode=fallback)
+            return use_model, infer_override_stt_mode(
+                use_model,
+                eff_base,
+                default_mode=def_mode,
+                url_changed=True,
+            )
         api = self.cfg_mgr.config.api
         if api.stt_override.enabled:
-            return use_model, _infer_draft_stt_mode(use_model, base_url=eff_base, fallback_mode=def_mode)
+            return use_model, infer_override_stt_mode(use_model, eff_base, default_mode=def_mode, url_changed=False)
         saved_pid = (api.stt_provider or api.preset or "").strip()
         return use_model, infer_stt_mode(saved_pid, use_model, eff_base, def_mode)
 
@@ -740,6 +753,8 @@ class SttClient:
     ) -> tuple[str, str]:
         def_url, _, def_model, _ = self.cfg_mgr.resolve_stt()
         preset_meta = PROVIDER_PRESETS.get(provider, {})
+        if preset_meta.get("supports_stt") is False and not (model and model.strip()):
+            raise ValueError(f"厂商 {preset_meta.get('name') or provider} 不支持语音识别，请切换其他 STT 厂商或显式指定模型")
         prov_cred = self.cfg_mgr.config.api.providers.get(provider)
         use_model = (model or "").strip() or str(preset_meta.get("stt_model") or "") or def_model
         eff_base = (
@@ -759,16 +774,12 @@ class SttClient:
 
     async def _test_doubao_connection(
         self, test_wav: bytes, *, model: str, base_url: str | None, api_key: str | None,
-        app_id: str | None, auth_mode: str | None,
+        provider: str | None = None,
     ) -> tuple[str, int, str]:
-        _, saved_app_id, _, saved_auth = self.cfg_mgr.resolve_doubao_speech()
-        # 沿用目标地址的凭证隔离，草稿空 AppID 也不能回退已保存值。
-        url, key = self.cfg_mgr.probe_target("doubao", base_url=base_url, api_key=api_key)
-        use_app_id = app_id.strip() if app_id is not None and app_id.strip() else ("" if app_id == "" else saved_app_id)
-        use_auth = (auth_mode or "").strip() or saved_auth
-        return await self._transcribe_doubao_asr(
-            test_wav, model, language="zh", cred_override=(url, use_app_id, key, use_auth),
-        )
+        # 显式厂商测试使用豆包凭证，当前配置测试跟随已启用的 STT 覆盖。
+        capability = "stt" if not provider and self.cfg_mgr.config.api.stt_override.enabled else "doubao"
+        url, key = self.cfg_mgr.probe_target(capability, base_url=base_url, api_key=api_key)
+        return await self._transcribe_doubao_asr(test_wav, model, language="zh", cred_override=(url, key))
 
     async def test_connection(
         self,
@@ -776,12 +787,12 @@ class SttClient:
         provider: str | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
-        app_id: str | None = None,
-        auth_mode: str | None = None,
         stt_mode: str | None = None,
         model: str | None = None,
     ) -> dict[str, Any]:
         """按当前生效配置或显式厂商草稿测试，不修改已保存配置。"""
+        if api_key is not None:
+            api_key = validate_header_secret(api_key)
         pid = (provider or "").strip()
         settings = {"base_url": base_url, "model": model, "stt_mode": stt_mode}
         use_model, use_mode = (
@@ -792,7 +803,8 @@ class SttClient:
             if pid and pid != "doubao_speech":
                 raise ValueError("豆包识别模式与所选厂商不匹配")
             text, ms, used_model = await self._test_doubao_connection(
-                test_wav, model=use_model, base_url=base_url, api_key=api_key, app_id=app_id, auth_mode=auth_mode,
+                test_wav, model=use_model, base_url=base_url, api_key=api_key,
+                provider=pid or None,
             )
         else:
             u_url, u_key = self.cfg_mgr.probe_target("stt", pid or None, base_url=base_url, api_key=api_key)
@@ -827,7 +839,8 @@ class SttClient:
         lang = None if direction == "en_to_zh" else "zh"
         transcript, stt_ms, stt_model = await self.transcribe_only(wav_bytes, language=lang)
         cleaned = transcript.strip()
-        if not cleaned or len(cleaned) < 2:
+        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in cleaned)
+        if not cleaned or (len(cleaned) < 2 and not has_cjk):
             return {
                 "empty": True,
                 "original": "",
