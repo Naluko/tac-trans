@@ -26,7 +26,7 @@ def mgr(tmp_path):
     manager = ConfigManager(path=tmp_path / 'config.json')
     manager.update({'api': {'stt_provider': 'deepseek', 'stt_mode': 'deepseek_asr',
                             'providers': {'deepseek': {'api_key': 'FAKE_A'},
-                                          'doubao_speech': {'api_key': 'FAKE_GOOD', 'app_id': 'APP'}}}})
+                                          'doubao_speech': {'api_key': 'FAKE_GOOD'}}}})
     return manager
 
 
@@ -205,13 +205,13 @@ def test_doubao_preview_revalidates_changed_key(tts, key):
 
 
 @pytest.mark.parametrize('key', [None, '********', 'FAKE_GOOD'])
-def test_doubao_preview_uses_draft_auth_and_empty_app_id(tts, key):
+def test_doubao_preview_uses_saved_key_on_masked_or_empty(tts, key):
     asyncio.run(tts.synthesize_pcm('试听', tts_engine='doubao_tts', strict_engine=True))
     asyncio.run(tts.synthesize_pcm('试听', tts_engine='doubao_tts', strict_engine=True, doubao_overrides={
-        'doubao_tts_auth_mode': 'legacy_app', 'doubao_tts_app_id': '', 'doubao_tts_access_key': key}))
+        'doubao_tts_access_key': key}))
     assert 2 == tts._synthesize_doubao.await_count
     kwargs = tts._synthesize_doubao.await_args.kwargs
-    assert ('legacy_app', '', 'FAKE_GOOD') == (kwargs['auth_mode'], kwargs['app_id'], kwargs['access_key'])
+    assert 'FAKE_GOOD' == kwargs['access_key']
     assert not tts._cache
 
 
@@ -281,10 +281,10 @@ def test_doubao_probe_uses_own_credentials(mgr, provider):
     mgr.config.api.stt_provider = 'doubao_speech'
     stt = SttClient(mgr, LlmClient(mgr))
     stt._transcribe_doubao_asr = AsyncMock(return_value=('OK', 1, 'fake'))
-    result = asyncio.run(stt.test_connection(provider=provider, app_id='', auth_mode='legacy_app'))
+    result = asyncio.run(stt.test_connection(provider=provider))
     assert 'doubao_asr' == result['stt_mode']
     expected_url = mgr.resolve_doubao_speech()[0]
-    assert (expected_url, '', 'FAKE_GOOD', 'legacy_app') == stt._transcribe_doubao_asr.await_args.kwargs['cred_override']
+    assert (expected_url, 'FAKE_GOOD') == stt._transcribe_doubao_asr.await_args.kwargs['cred_override']
 
 
 def test_doubao_ws_direct_proxy_and_retry_on_reset(mgr, monkeypatch):
@@ -330,7 +330,7 @@ def test_doubao_ws_direct_proxy_and_retry_on_reset(mgr, monkeypatch):
     stt = SttClient(mgr, LlmClient(mgr))
     text, _, _ = asyncio.run(stt._transcribe_doubao_sauc_nostream(
         stt_mod._make_test_wav_bytes(), 'volc.seedasr.sauc.duration', language='zh',
-        base_url='https://openspeech.bytedance.com', app_id='', token='FAKE_GOOD', auth_mode='api_key',
+        base_url='https://openspeech.bytedance.com', token='FAKE_GOOD',
     ))
     assert '收到' == text
     assert 2 == len(ws_calls)
@@ -353,7 +353,7 @@ def test_doubao_ws_empty_reset_error_reports_exception_name(mgr, monkeypatch):
     with pytest.raises(RuntimeError, match='ConnectionResetError'):
         asyncio.run(stt._transcribe_doubao_sauc_nostream(
             stt_mod._make_test_wav_bytes(), 'volc.seedasr.sauc.duration', language='zh',
-            base_url='https://openspeech.bytedance.com', app_id='', token='FAKE_GOOD', auth_mode='api_key',
+            base_url='https://openspeech.bytedance.com', token='FAKE_GOOD',
         ))
 
 

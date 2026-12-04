@@ -34,6 +34,17 @@ jobs:
         working-directory: backend
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Install frontend dependencies for cross-end draft tests
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
       - uses: astral-sh/setup-uv@v5
       - name: Sync backend dependencies
         run: uv sync --group dev

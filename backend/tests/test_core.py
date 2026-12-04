@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 from fastapi.testclient import TestClient
@@ -567,9 +568,19 @@ def test_desktop_private_auth_hides_token_from_html(monkeypatch, tmp_path: Path)
         assert token not in resp_private.text
         assert 'name="tactrans-auth-mode" content="desktop-bridge"' in resp_private.text
 
-        bridge_token = _DesktopBridge().get_session_token()
+        # 浏览器不能绑定自己的窗口；仅 Python 绑定后才能从合法来源取得令牌。
+        origin = "http://127.0.0.1:18765"
+        bridge = _DesktopBridge()
+        assert not hasattr(bridge, "attach")
+        assert bridge.get_session_token() == ""
+        window = Mock()
+        bridge._attach(window, origin)
+        window.get_current_url.return_value = "https://foreign.invalid/"
+        assert bridge.get_session_token() == ""
+        window.get_current_url.return_value = origin + "/index.html"
+        bridge_token = bridge.get_session_token()
         assert bridge_token == token
-        r_api = client.get("/api/bootstrap", headers={"X-TacTrans-Token": bridge_token})
+        r_api = client.get("/api/logs", headers={"X-TacTrans-Token": bridge_token})
         assert r_api.status_code == 200
     finally:
         set_desktop_private_auth(False)
@@ -1002,41 +1013,52 @@ def test_doubao_tts_v3_v2_and_secret_protection(tmp_path: Path, monkeypatch) -> 
     mgr = ConfigManager(path=cfg_file)
     mgr.update(
         {
+            "api": {
+                "providers": {
+                    "doubao_speech": {
+                        "api_key": "volc-secret-token-987654",
+                    }
+                }
+            },
             "voice_out": {
                 "tts_engine": "doubao_tts",
-                "doubao_tts_app_id": "12345678",
-                "doubao_tts_access_key": "volc-secret-token-987654",
                 "doubao_tts_resource_id": "seed-tts-2.0",
                 "doubao_tts_voice": "en_male_tim_uranus_bigtts",
                 "doubao_tts_speech_rate": 15,
-            }
+            },
         }
     )
 
-    # 1. Disk encryption & public masking + masked preservation + bidirectional sync with doubao_speech vault
+    # 1. Disk encryption & public masking + masked preservation
     disk_raw = json.loads(cfg_file.read_text(encoding="utf-8"))
-    assert disk_raw["voice_out"]["doubao_tts_access_key"].startswith(DPAPI_PREFIX)
-    assert mgr.config.voice_out.doubao_tts_auth_mode == "api_key"
-    assert mgr.config.api.providers["doubao_speech"].auth_mode == "api_key"
+    assert disk_raw["api"]["providers"]["doubao_speech"]["api_key"].startswith(DPAPI_PREFIX)
+    assert "doubao_tts_access_key" not in disk_raw["voice_out"]
+    assert "doubao_tts_app_id" not in disk_raw["voice_out"]
+    assert "doubao_tts_auth_mode" not in disk_raw["voice_out"]
     assert mgr.config.api.providers["doubao_speech"].api_key == "volc-secret-token-987654"
-    assert mgr.config.api.providers["doubao_speech"].app_id == "12345678"
     pub = mgr.public_dump()
-    assert "****" in pub["voice_out"]["doubao_tts_access_key"]
-    assert "987654" not in pub["voice_out"]["doubao_tts_access_key"]
+    assert "****" in pub["api"]["providers"]["doubao_speech"]["api_key"]
+    assert "987654" not in pub["api"]["providers"]["doubao_speech"]["api_key"]
 
     mgr.update(
         {
+            "api": {
+                "providers": {
+                    "doubao_speech": {
+                        "api_key": pub["api"]["providers"]["doubao_speech"]["api_key"],
+                    }
+                }
+            },
             "voice_out": {
-                "doubao_tts_access_key": pub["voice_out"]["doubao_tts_access_key"],
                 "doubao_tts_speech_rate": 20,
                 "doubao_tts_loudness_rate": 15,
                 "doubao_tts_pitch": -3,
                 "doubao_tts_language": "en",
                 "doubao_tts_similarity": "high_fidelity",
-            }
+            },
         }
     )
-    assert mgr.config.voice_out.doubao_tts_access_key == "volc-secret-token-987654"
+    assert mgr.config.api.providers["doubao_speech"].api_key == "volc-secret-token-987654"
     assert mgr.config.voice_out.doubao_tts_speech_rate == 20
     assert mgr.config.voice_out.doubao_tts_loudness_rate == 15
     assert mgr.config.voice_out.doubao_tts_pitch == -3
@@ -1085,12 +1107,12 @@ def test_doubao_tts_v3_v2_and_secret_protection(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setattr(tts_mod, "get_http_client", lambda: FakeHttpClient())
     tts = TtsClient(mgr)
 
-    # 2. TTS 2.0 default api_key auth uses single X-Api-Key header (no X-Api-App-Id leak even when app_id is filled)
+    # 2. TTS 2.0 default api_key auth uses single X-Api-Key header
     audio, sr, ms = asyncio.run(
         tts.synthesize_pcm(
             "Enemy tank spotted!",
             tts_engine="doubao_tts",
-            doubao_overrides={"doubao_tts_access_key": pub["voice_out"]["doubao_tts_access_key"]},
+            doubao_overrides={"doubao_tts_access_key": pub["api"]["providers"]["doubao_speech"]["api_key"]},
             strict_engine=True,
         )
     )
@@ -1117,13 +1139,12 @@ def test_doubao_tts_v3_v2_and_secret_protection(tmp_path: Path, monkeypatch) -> 
     _, _, ms2 = asyncio.run(tts.synthesize_pcm("Enemy tank spotted!", tts_engine="doubao_tts"))
     assert 0 == ms2 and 2 == len(calls)
 
-    # 3. TTS 2.0 legacy_app auth sends X-Api-App-Id + X-Api-Access-Key; S_ cloned voice routes to seed-icl-2.0 + tone_fidelity when auto
+    # 3. S_ cloned voice routes to seed-icl-2.0 + tone_fidelity when auto
     asyncio.run(
         tts.synthesize_pcm(
             "Rotate B!",
             tts_engine="doubao_tts",
             doubao_overrides={
-                "doubao_tts_auth_mode": "legacy_app",
                 "doubao_tts_voice": "S_custom_clone_01",
                 "doubao_tts_language": "auto",
                 "doubao_tts_similarity": "high_fidelity",
@@ -1132,9 +1153,9 @@ def test_doubao_tts_v3_v2_and_secret_protection(tmp_path: Path, monkeypatch) -> 
         )
     )
     assert len(calls) == 3
-    assert calls[2]["headers"]["X-Api-App-Id"] == "12345678"
-    assert calls[2]["headers"]["X-Api-Access-Key"] == "volc-secret-token-987654"
-    assert "X-Api-Key" not in calls[2]["headers"]
+    assert calls[2]["headers"]["X-Api-Key"] == "volc-secret-token-987654"
+    assert "X-Api-App-Id" not in calls[2]["headers"]
+    assert "X-Api-Access-Key" not in calls[2]["headers"]
     assert calls[2]["headers"]["X-Api-Resource-Id"] == "seed-icl-2.0"
     assert json.loads(calls[2]["json"]["req_params"]["additions"])["tone_fidelity"] is True
 
@@ -1182,15 +1203,14 @@ def test_doubao_tts_v3_v2_and_secret_protection(tmp_path: Path, monkeypatch) -> 
     mgr.update({"voice_out": {"doubao_tts_resource_id": "volcano_tts"}})
     assert mgr.config.voice_out.doubao_tts_resource_id == "seed-tts-2.0"
 
-    # 5. strict_engine=True fails loudly if access key cleared (sync clears doubao_speech vault too)
-    mgr.update({"voice_out": {"doubao_tts_access_key": ""}})
-    assert mgr.config.voice_out.doubao_tts_access_key == ""
+    # 5. strict_engine=True fails loudly if doubao_speech API key is cleared
+    mgr.update({"api": {"providers": {"doubao_speech": {"api_key": ""}}}})
     assert mgr.config.api.providers["doubao_speech"].api_key == ""
     try:
         asyncio.run(tts.synthesize_pcm("Need ammo!", tts_engine="doubao_tts", strict_engine=True))
-        raise AssertionError("Expected RuntimeError when doubao_tts_access_key is empty")
+        raise AssertionError("Expected RuntimeError when doubao_speech api_key is empty")
     except RuntimeError as exc:
-        assert "API Key" in str(exc) or "Access Token" in str(exc)
+        assert "API Key" in str(exc)
 
 
 def test_doubao_asr_and_provider_models_api(tmp_path: Path, monkeypatch) -> None:
@@ -1209,17 +1229,12 @@ def test_doubao_asr_and_provider_models_api(tmp_path: Path, monkeypatch) -> None
                 "stt_model": "volc.bigasr.auc_turbo",
                 "providers": {
                     "doubao_speech": {
-                        "app_id": "app-8888",
                         "api_key": "tok-doubao-asr-secret",
                     }
                 },
             }
         }
     )
-    # Must also sync into voice_out for unified Doubao Speech credential UX
-    assert mgr.config.voice_out.doubao_tts_app_id == "app-8888"
-    assert mgr.config.voice_out.doubao_tts_access_key == "tok-doubao-asr-secret"
-    assert mgr.config.voice_out.doubao_tts_auth_mode == "api_key"
 
     asr_calls: list[dict[str, Any]] = []
 
@@ -1248,15 +1263,6 @@ def test_doubao_asr_and_provider_models_api(tmp_path: Path, monkeypatch) -> None
     assert "X-Api-App-Key" not in asr_calls[0]["headers"]
     assert asr_calls[0]["headers"]["X-Api-Resource-Id"] == "volc.bigasr.auc_turbo"
     assert asr_calls[0]["json"]["audio"]["language"] == "zh-CN"
-
-    # Legacy auth_mode sends X-Api-App-Key + X-Api-Access-Key
-    mgr.update({"api": {"providers": {"doubao_speech": {"auth_mode": "legacy_app"}}}})
-    assert mgr.config.voice_out.doubao_tts_auth_mode == "legacy_app"
-    asyncio.run(stt.transcribe_only(b"RIFF....", language="en"))
-    assert len(asr_calls) == 2
-    assert asr_calls[1]["headers"]["X-Api-App-Key"] == "app-8888"
-    assert asr_calls[1]["headers"]["X-Api-Access-Key"] == "tok-doubao-asr-secret"
-    assert "X-Api-Key" not in asr_calls[1]["headers"]
 
     # 1b. Doubao SAUC bigmodel_nostream binary WebSocket protocol (volc.seedasr.sauc.duration / concurrent)
     import gzip
@@ -1385,12 +1391,11 @@ def test_doubao_asr_and_provider_models_api(tmp_path: Path, monkeypatch) -> None
     assert (last_frame[1] >> 4) == 0b0010 and (last_frame[1] & 0x0F) == 0b0011
     assert struct.unpack(">i", last_frame[4:8])[0] < 0
 
-    # Auto-lang + legacy_app header check when language=None
-    mgr.update({"api": {"providers": {"doubao_speech": {"auth_mode": "legacy_app"}}}})
+    # Auto-lang + X-Api-Key header check when language=None
     asyncio.run(stt.transcribe_only(real_wav, language=None))
-    assert ws_sessions[1]["headers"]["X-Api-App-Key"] == "app-8888"
-    assert ws_sessions[1]["headers"]["X-Api-Access-Key"] == "tok-doubao-asr-secret"
-    assert "X-Api-Key" not in ws_sessions[1]["headers"]
+    assert ws_sessions[1]["headers"]["X-Api-Key"] == "tok-doubao-asr-secret"
+    assert "X-Api-App-Key" not in ws_sessions[1]["headers"]
+    assert "X-Api-Access-Key" not in ws_sessions[1]["headers"]
     full_json_auto = json.loads(gzip.decompress(ws_sessions[1]["frames"][0][12:]).decode("utf-8"))
     assert "language" not in full_json_auto["audio"]
     assert full_json_auto["request"]["enable_auto_lang"] is True
@@ -1726,5 +1731,5 @@ def test_pre_release_security_redaction_and_doubao_key_presence(tmp_path: Path) 
 
     mgr = ConfigManager(path=tmp_path / "cfg_doubao_key.json")
     assert mgr.has_any_api_key() is False
-    mgr.config.voice_out.doubao_tts_access_key = "db-only-key"
+    mgr.config.api.providers["doubao_speech"].api_key = "db-only-key"
     assert mgr.has_any_api_key() is True
